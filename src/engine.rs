@@ -1,6 +1,10 @@
-use crate::config::{Band, Config};
-use resonance_ipc::{Command, DaemonState, EffectsState, Response, RoutingMatrix, transport::SyncClient};
+use crate::{config::Config, phase, presets::Crossfeed};
+use resonance_ipc::{Command, DaemonState, EffectsState, FxEffectId, OutputEffects, Response, RoutingMatrix, transport::SyncClient};
 use std::{path::{Path, PathBuf}, process::{Child, Command as Process}, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread, time::{Duration, Instant}};
+
+// #######################################################
+// share playback format and monitor readings with the UI
+// #######################################################
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AudioFormat {
@@ -21,7 +25,7 @@ impl From<&DaemonState> for AudioFormat {
 
 #[derive(Default)]
 pub struct Shared {
-    prepared: Option<(AudioFormat, Arc<Config>)>,
+    prepared: Option<(AudioFormat, Arc<PlaybackSettings>)>,
     pub target: Option<Option<String>>,
     pub state: Option<DaemonState>,
     pub status: String,
@@ -34,10 +38,41 @@ pub struct Shared {
     pub spectrum_levels: Option<Arc<crate::spectrum::Levels>>,
     pub monitor_mode: Option<i32>,
     pub monitor_signal: Option<Arc<crate::monitor::Signal>>,
+    pub true_peaks: Option<[f32; 2]>,
+    pub reset_true_peak: bool,
+    pub limiter_reduction_db: f32,
+    pub limiter_overlay_requested: bool,
+    pub limiter_hit: Option<LimiterHit>,
+}
+
+pub struct LimiterHit {
+    pub time: Instant,
+    pub reduction_db: f32,
+    pub regions: Vec<(f32, f32)>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct PlaybackEffects {
+    pub crossfeed: Crossfeed,
+    pub output: OutputEffects,
+}
+
+#[derive(Default)]
+struct PlaybackSettings {
+    config: Config,
+    phase_mode: phase::Mode,
+    playback_effects: PlaybackEffects,
+}
+
+impl PlaybackSettings {
+    fn effects(&self) -> EffectsState {
+        let (crossfeed_intensity, crossfeed_enabled) = self.playback_effects.crossfeed.settings();
+        EffectsState { crossfeed_intensity, crossfeed_enabled, ..EffectsState::default() }
+    }
 }
 
 impl Shared {
-    fn prepared_for(&self, format: &AudioFormat) -> Option<Arc<Config>> {
+    fn prepared_for(&self, format: &AudioFormat) -> Option<Arc<PlaybackSettings>> {
         self.prepared.as_ref()
             .filter(|(prepared_format, _)| prepared_format == format)
             .map(|(_, cfg)| cfg.clone())
@@ -64,6 +99,10 @@ pub fn balance_matrix(channels: usize, cfg: &Config) -> RoutingMatrix {
     for ch in 0..channels { gains[ch * channels + ch] = match ch { 0 => l, 1 => r, _ => 1.0 }; }
     RoutingMatrix { in_ch: channels, out_ch: channels, gains }
 }
+
+// #######################################################
+// turn EQ edits into engine commands
+// #######################################################
 
 fn update_plan(previous: Option<&Config>, cfg: &Config, channels: usize, sample_rate: f64) -> Result<Vec<Command>, String> {
     cfg.validate()?;
@@ -131,25 +170,90 @@ fn update_plan(previous: Option<&Config>, cfg: &Config, channels: usize, sample_
     Ok(commands)
 }
 
-fn active_spline(config: &Config) -> Option<std::borrow::Cow<'_, [Band]>> {
-    if config.bypass { return None; }
-    let points = config.spline_correction();
-    points.iter().any(|point| point.gain_db != 0.0).then_some(points)
+// #######################################################
+// order filter and gain changes for playback
+// #######################################################
+
+fn playback_plan(
+    previous: Option<&PlaybackSettings>,
+    desired: &PlaybackSettings,
+    format: &AudioFormat,
+    convolution: Option<Command>,
+) -> Result<Vec<Command>, String> {
+    let before = previous.map(|settings| settings.phase_mode.biquad_config(&settings.config));
+    let after = desired.phase_mode.biquad_config(&desired.config);
+    let mut commands = update_plan(before.as_deref(), &after, format.channels, format.sample_rate)?;
+    if let Some(command) = commands.first_mut()
+        && let Command::ApplyState { preamp_db, enabled, bands, .. } = command
+    {
+        let (preamp_db, enabled, bands) = (*preamp_db, *enabled, std::mem::take(bands));
+        let effects = desired.effects();
+        let output_effects = desired.playback_effects.output;
+        *command = Command::ApplyStateWithOutputEffects { preamp_db, enabled, bands, effects, output_effects };
+    } else if let Some(old) = previous {
+        let before = old.playback_effects;
+        let after = desired.playback_effects;
+        if before.crossfeed != after.crossfeed {
+            // Set the amount first so enabling crossfeed starts at the selected strength.
+            let (value, enabled) = after.crossfeed.settings();
+            commands.push(Command::SetEffectIntensity { effect: FxEffectId::Crossfeed, value });
+            if enabled != before.crossfeed.settings().1 {
+                commands.push(Command::SetEffectEnabled { effect: FxEffectId::Crossfeed, enabled });
+            }
+        }
+        if before.output != after.output {
+            commands.push(Command::SetOutputEffects(after.output));
+        }
+    }
+    if let Some(convolution) = convolution {
+        let mut deferred = Vec::new();
+        // A full sync swaps the IIR bands. Keep the chain bypassed until its
+        // convolution is in place, and raise preamp only after the IR change.
+        commands.retain_mut(|command| {
+            match command {
+                Command::ApplyStateWithOutputEffects { enabled, .. } if *enabled => {
+                    *enabled = false;
+                    deferred.push(Command::SetPower { enabled: true });
+                }
+                Command::SetPower { enabled: true } => {
+                    deferred.push(Command::SetPower { enabled: true });
+                    return false;
+                }
+                Command::SetPreamp { db } if before.as_ref().is_some_and(|cfg| *db > cfg.preamp_db) => {
+                    deferred.push(Command::SetPreamp { db: *db });
+                    return false;
+                }
+                _ => {}
+            }
+            true
+        });
+        commands.push(convolution);
+        commands.extend(deferred);
+    }
+    Ok(commands)
 }
 
-fn update_spline(
-    client: &mut SyncClient,
-    path: &Path,
-    points: Option<&[Band]>,
-    sample_rate: u32,
-) -> Result<(), String> {
-    if let Some(points) = points {
-        crate::storage::write_text(path, &crate::spline::kernel_wav(points, sample_rate))
-            .map_err(|error| format!("Could not save spline filter: {error}"))?;
-        request(client, Command::SetConvolutionIr { path: path.to_string_lossy().into_owned() })
-    } else {
-        request(client, Command::ClearConvolutionIr)
+fn apply_playback(
+    settings: &PlaybackSettings,
+    format: &AudioFormat,
+    convolution: Option<String>,
+) -> Result<Command, String> {
+    if !(1..=64).contains(&format.channels) {
+        return Err("Unsupported audio channel count".into());
     }
+    let cfg = settings.phase_mode.biquad_config(&settings.config);
+    let bands = cfg.parametric_bands()
+        .iter()
+        .filter(|band| band.frequency_hz < format.sample_rate / 2.0)
+        .map(|band| band.state())
+        .collect();
+    let routing = (format.channels > 1 && cfg.gains() != (1.0, 1.0))
+        .then(|| balance_matrix(format.channels, &cfg));
+    let preamp_db = cfg.preamp_db;
+    let enabled = !cfg.bypass;
+    let effects = settings.effects();
+    let output_effects = settings.playback_effects.output;
+    Ok(Command::ApplyAdvancedPlayback { preamp_db, enabled, bands, routing, convolution, effects, output_effects })
 }
 
 fn route(client: &mut SyncClient, output: Option<&str>) -> Result<Option<String>, String> {
@@ -163,6 +267,10 @@ fn route(client: &mut SyncClient, output: Option<&str>) -> Result<Option<String>
     }
 }
 
+// #######################################################
+// keep the audio engine connected and in sync
+// #######################################################
+
 impl Engine {
     #[cfg(test)]
     pub(crate) fn idle_for_test() -> Self {
@@ -174,7 +282,7 @@ impl Engine {
     }
 
     pub fn start(directory: &Path) -> Self {
-        let spline_path = directory.join("live-spline.wav");
+        let ir_path = directory.join("live-eq.wav");
         let shared = Arc::new(Mutex::new(Shared { status: "Starting audio engine…".into(), ..Shared::default() }));
         let running = Arc::new(AtomicBool::new(true));
         let state = shared.clone();
@@ -206,19 +314,26 @@ impl Engine {
                     }
                 };
                 let session = (|| -> Result<(), String> {
-                    // This UI deliberately exposes only EQ, preamp and balance.
-                    request(&mut client, Command::ClearConvolutionIr)?;
-                    request(&mut client, Command::SetDither { bits: None })?;
-                    request(&mut client, Command::SetPhaseMode { linear: false })?;
-                    let mut applied: Option<(AudioFormat, Arc<Config>)> = None;
-                    let mut installed_spline: Option<(u32, Vec<Band>)> = None;
-                    let mut last_spline_edit = None::<Instant>;
+                    // The app renders its buffered modes into one IR, including
+                    // both the parametric and spline parts of the curve.
+                    #[cfg(not(target_os = "linux"))]
+                    {
+                        request(&mut client, Command::ClearConvolutionIr)?;
+                        request(&mut client, Command::SetDither { bits: None })?;
+                        request(&mut client, Command::SetPhaseMode { linear: false })?;
+                    }
+                    let mut applied: Option<(AudioFormat, Arc<PlaybackSettings>)> = None;
+                    let mut installed_filter: Option<phase::Filter> = None;
+                    let mut last_filter_edit = None::<Instant>;
                     let mut route_pending = if cfg!(windows) { None } else { Some(pinned_output.clone()) };
                     let mut route_error = None;
                     let mut capture = crate::scope::Capture::default();
                     let mut analyzer = crate::spectrum::Analyzer::default();
                     let mut previous_resolution = None;
                     let mut next_analysis = Instant::now();
+                    let mut next_limiter_analysis = next_analysis;
+                    #[cfg(target_os = "linux")]
+                    let mut next_limiter_capture = next_analysis;
                     let mut previous_monitor_mode = None;
                     let mut next_monitor_poll = Instant::now();
                     let mut next_poll = Instant::now();
@@ -240,12 +355,33 @@ impl Engine {
                             }
                         }
                         let snapshot = client.get_state().map_err(|e| e.to_string())?;
-                        let (scope_requested, spectrum_requested, meter_capture_requested, monitor_mode) = {
-                            let shared = state.lock().unwrap();
-                            (shared.scope_requested, shared.spectrum_requested, shared.meter_capture_requested, shared.monitor_mode)
+                        let format = AudioFormat::from(&snapshot);
+                        let (scope_requested, spectrum_requested, meter_capture_requested, monitor_mode, reset_peak_request,
+                             prepared, limiter_overlay_requested) = {
+                            let mut shared = state.lock().unwrap();
+                            (shared.scope_requested, shared.spectrum_requested, shared.meter_capture_requested,
+                             shared.monitor_mode, std::mem::take(&mut shared.reset_true_peak),
+                             shared.prepared_for(&format), shared.limiter_overlay_requested)
                         };
+                        let watch_limiter = prepared.as_ref().is_some_and(|settings| {
+                            settings.playback_effects.output.limiter_enabled && !settings.config.bypass
+                        });
+                        let reduction = if watch_limiter {
+                            match client.send_recv(Command::ReadLimiterReduction) {
+                                Ok(Response::LimiterReduction(db)) => db,
+                                _ => 0.0,
+                            }
+                        } else { 0.0 };
+                        let limiter_overlay = watch_limiter && limiter_overlay_requested;
                         let stereo_requested = cfg!(windows) && monitor_mode == Some(crate::live::STEREO_FIELD_MODE);
+                        let peak_requested = monitor_mode == Some(crate::live::TRUE_PEAK_MODE);
+                        let peak_was_requested = previous_monitor_mode == Some(crate::live::TRUE_PEAK_MODE);
+                        let reset_peak = reset_peak_request || !peak_was_requested;
                         let now = Instant::now();
+                        let analyze_limiter = limiter_overlay && reduction >= 0.05 && now >= next_limiter_analysis;
+                        if analyze_limiter {
+                            next_limiter_analysis = now + Duration::from_millis(64);
+                        }
                         let analyze = spectrum_requested != previous_resolution
                             || (spectrum_requested.is_some() && now >= next_analysis);
                         if analyze {
@@ -260,18 +396,70 @@ impl Engine {
                         } else {
                             0
                         };
+                        let stereo_frames = if cfg!(windows) && analyze_limiter {
+                            crate::scope::CAPTURE_FRAMES as usize
+                        } else if stereo_requested {
+                            crate::monitor::FIELD_FRAMES
+                        } else { 0 };
                         let audio = capture.read(
                             &mut client, &snapshot,
-                            frames > 0 || meter_capture_requested || stereo_requested,
+                            frames > 0 || meter_capture_requested || stereo_requested
+                                || (cfg!(windows) && (peak_requested || limiter_overlay)),
                             frames,
-                            stereo_requested,
+                            stereo_frames,
                         );
                         let waveform = audio.as_ref().filter(|_| scope_requested)
                             .map(|audio| Arc::from(crate::scope::window(&audio.samples, audio.rate)));
                         let spectrum = audio.as_ref().filter(|_| analyze).zip(spectrum_requested)
                             .map(|(audio, resolution)| analyzer.levels(&audio.samples, audio.rate, resolution)
                                 .unwrap_or_else(|| crate::spectrum::Levels::silent(resolution)));
-                        let format = AudioFormat::from(&snapshot);
+                        #[cfg(target_os = "linux")]
+                        let limiter_capture = if limiter_overlay && (analyze_limiter || now >= next_limiter_capture) {
+                            next_limiter_capture = now + Duration::from_millis(120);
+                            // Keep recent stereo history available and fetch samples only on a hit.
+                            let frames = if analyze_limiter { crate::scope::CAPTURE_FRAMES as u16 } else { 0 };
+                            match client.send_recv(Command::CaptureMonitor { frames }) {
+                                Ok(Response::MonitorCapture { rate, frames }) if f64::from(rate) == format.sample_rate => {
+                                    Some((rate, frames))
+                                }
+                                _ => None,
+                            }
+                        } else { None };
+                        let limiter_hit = if analyze_limiter {
+                            let resolution = spectrum_requested.unwrap_or(crate::spectrum::Resolution::Standard);
+                            #[cfg(target_os = "linux")]
+                            let levels = limiter_capture.as_ref().and_then(|(rate, frames)| {
+                                analyzer.stereo_levels(frames.iter().map(|&[_, _, left, right]| [left, right]),
+                                    f64::from(*rate), resolution)
+                            });
+                            #[cfg(windows)]
+                            let levels = audio.as_ref().and_then(|audio| {
+                                analyzer.stereo_levels(audio.stereo.iter().copied(), audio.rate, resolution)
+                            });
+                            #[cfg(not(any(target_os = "linux", windows)))]
+                            let levels = analyzer.levels(&[], format.sample_rate, resolution);
+                            // A stopped stream can leave a gain-reduction reading behind.
+                            // Only refresh the highlight when its audio history is current.
+                            levels.map(|levels| LimiterHit {
+                                time: now,
+                                reduction_db: reduction,
+                                regions: crate::spectrum::dominant_regions(levels.as_slice()),
+                            })
+                        } else { None };
+                        // Read the peaks from PipeWire on Linux and WASAPI loopback on Windows.
+                        #[cfg(target_os = "linux")]
+                        let true_peaks = if peak_requested {
+                            match client.send_recv(Command::ReadTruePeak { reset: reset_peak }) {
+                                Ok(Response::TruePeak { peaks }) => peaks,
+                                _ => None,
+                            }
+                        } else { None };
+                        #[cfg(windows)]
+                        let true_peaks = if peak_requested || peak_was_requested {
+                            capture.true_peak(peak_requested, reset_peak)
+                        } else { None };
+                        #[cfg(not(any(target_os = "linux", windows)))]
+                        let true_peaks: Option<[f32; 2]> = None;
                         let monitor_changed = monitor_mode != previous_monitor_mode;
                         let refresh_monitor = monitor_changed || (monitor_mode.is_some() && Instant::now() >= next_monitor_poll);
                         let monitor_signal = if refresh_monitor {
@@ -288,9 +476,12 @@ impl Engine {
                             previous_monitor_mode = monitor_mode;
                             #[cfg(windows)]
                             { audio.as_ref().filter(|_| stereo_requested)
-                                .map(|audio| crate::monitor::Signal::stereo(audio.stereo.clone())) }
+                                .map(|audio| {
+                                    let start = audio.stereo.len().saturating_sub(crate::monitor::FIELD_FRAMES);
+                                    crate::monitor::Signal::stereo(audio.stereo[start..].to_vec())
+                                }) }
                             #[cfg(target_os = "linux")]
-                            { monitor_mode.and_then(|mode| {
+                            { monitor_mode.filter(|&mode| mode != crate::live::TRUE_PEAK_MODE).and_then(|mode| {
                                 if snapshot.meters.in_peak.max(snapshot.meters.out_peak) <= 0.00001 {
                                     return None;
                                 }
@@ -313,7 +504,7 @@ impl Engine {
                         } else {
                             None
                         };
-                        let prepared = {
+                        {
                             let mut s = state.lock().unwrap();
                             s.clipped |= snapshot.meters.clip || snapshot.meters.out_peak >= 1.0;
                             #[cfg(windows)]
@@ -326,43 +517,69 @@ impl Engine {
                             if refresh_monitor {
                                 s.monitor_signal = monitor_signal.map(Arc::new);
                             }
-                            s.prepared_for(&format)
-                        };
-                        let status = if let Some(cfg) = prepared {
-                            let previous = applied.as_ref().filter(|(on, _)| *on == format).map(|(_, cfg)| cfg.as_ref());
-                            let rate = format.sample_rate.round() as u32;
-                            let new_spline = active_spline(&cfg).map(|points| (rate, points));
-                            let old_spline = installed_spline.as_ref().map(|(rate, points)| (*rate, points.as_slice()));
-                            let requested_spline = new_spline.as_ref().map(|(rate, points)| (*rate, points.as_ref()));
-                            let spline_changed = old_spline != requested_spline;
-                            let should_wait = spline_changed && old_spline.zip(requested_spline)
-                                .is_some_and(|(old, new)| old.0 == new.0)
-                                && last_spline_edit.is_some_and(|last| last.elapsed() < Duration::from_millis(80));
-                            if (previous.is_none_or(|previous| !std::ptr::eq(previous, cfg.as_ref())) || spline_changed) && !should_wait {
-                                if spline_changed && new_spline.is_none() {
-                                    update_spline(&mut client, &spline_path, None, rate)?;
-                                }
-                                for command in update_plan(previous, &cfg, format.channels, format.sample_rate)? {
-                                    if !alive.load(Ordering::Relaxed) { return Ok(()); }
-                                    request(&mut client, command)?;
-                                }
-                                if spline_changed {
-                                    if let Some((rate, points)) = requested_spline {
-                                        update_spline(&mut client, &spline_path, Some(points), rate)?;
-                                    }
-                                    installed_spline = new_spline.map(|(rate, points)| (rate, points.into_owned()));
-                                    last_spline_edit = Some(Instant::now());
-                                }
-                                applied = Some((format, cfg.clone()));
+                            if !peak_requested || reset_peak {
+                                s.true_peaks = None;
                             }
-                            if cfg.bypass { "Bypassed · original audio" } else { "Engine connected · settings sent" }
+                            // Keep the highest unread peaks in case the UI skips a refresh.
+                            if let Some(peaks) = true_peaks.filter(|_| s.monitor_mode == Some(crate::live::TRUE_PEAK_MODE) && !s.reset_true_peak) {
+                                let unread = s.true_peaks.get_or_insert([0.0; 2]);
+                                for (peak, next) in unread.iter_mut().zip(peaks) {
+                                    *peak = peak.max(next);
+                                }
+                            }
+                            s.limiter_reduction_db = reduction;
+                            if limiter_hit.is_some() && s.limiter_overlay_requested {
+                                s.limiter_hit = limiter_hit;
+                            }
+                        }
+                        let status = if let Some(settings) = prepared {
+                            let previous = applied.as_ref().filter(|(on, _)| *on == format)
+                                .map(|(_, settings)| settings);
+                            if previous.is_none_or(|old| !Arc::ptr_eq(old, &settings)) {
+                                settings.config.validate()?;
+                                let rate = format.sample_rate.round() as u32;
+                                let filter = phase::Filter::new(settings.phase_mode, &settings.config, rate);
+                                let filter_changed = installed_filter != filter;
+                                let same_mode_and_rate = installed_filter.as_ref().zip(filter.as_ref())
+                                    .is_some_and(|(old, new)| old.mode == new.mode && old.sample_rate == new.sample_rate);
+                                let should_wait = filter_changed && same_mode_and_rate
+                                    && last_filter_edit.is_some_and(|last| last.elapsed() < Duration::from_millis(80));
+                                if !should_wait {
+                                    let path = filter.as_ref().map(|_| ir_path.to_string_lossy().into_owned());
+                                    if let Some(filter) = filter.as_ref().filter(|_| filter_changed) {
+                                        crate::storage::write_text(&ir_path, &filter.wav()?)
+                                            .map_err(|error| format!("Could not save EQ filter: {error}"))?;
+                                    }
+                                    // Send the filter, gain, and routing together for a Linux playback transition.
+                                    let commands = if cfg!(target_os = "linux") && (previous.is_none() || filter_changed) {
+                                        vec![apply_playback(&settings, &format, path)?]
+                                    } else {
+                                        let convolution = filter_changed.then(|| match path {
+                                            Some(path) => Command::SetConvolutionIr { path },
+                                            None => Command::ClearConvolutionIr,
+                                        });
+                                        playback_plan(previous.map(Arc::as_ref), &settings, &format, convolution)?
+                                    };
+                                    for command in commands {
+                                        if !alive.load(Ordering::Relaxed) { return Ok(()); }
+                                        request(&mut client, command)?;
+                                    }
+                                    if filter_changed {
+                                        installed_filter = filter;
+                                        last_filter_edit = Some(Instant::now());
+                                    }
+                                    applied = Some((format, settings.clone()));
+                                }
+                            }
+                            if settings.config.bypass { "Bypassed · original audio" } else { "Engine connected · settings sent" }
                         } else {
                             // The UI selects the linked preset and calculates headroom
                             // for this format before we send any settings for it.
                             applied = None;
                             "Preparing settings for output…"
                         };
-                        state.lock().unwrap().status = route_error.as_ref().map_or_else(|| status.into(), |error| format!("Output switch: {error}"));
+                        state.lock().unwrap().status = route_error.as_ref()
+                            .map_or_else(|| status.into(), |error| format!("Output switch: {error}"));
                         // Keep the cadence across small timer delays and skip missed ticks.
                         let now = Instant::now();
                         let interval = if scope_requested || meter_capture_requested || monitor_mode == Some(crate::live::STEREO_FIELD_MODE) {
@@ -378,6 +595,8 @@ impl Engine {
                     let mut s = state.lock().unwrap(); s.state = None; s.scope_samples = None;
                     s.spectrum_levels = None;
                     s.monitor_signal = None;
+                    s.true_peaks = None;
+                    s.limiter_hit = None;
                     s.status = format!("Audio connection: {e}");
                     drop(s); thread::sleep(Duration::from_millis(750));
                 }
@@ -400,14 +619,14 @@ impl Engine {
                     let _ = process.wait();
                 }
             }
-            let _ = std::fs::remove_file(spline_path);
+            let _ = std::fs::remove_file(ir_path);
         });
         Self { shared, running, worker: Some(worker) }
     }
 
-    pub fn submit(&self, format: &AudioFormat, cfg: Config) {
+    pub fn submit(&self, format: &AudioFormat, config: Config, phase_mode: phase::Mode, playback_effects: PlaybackEffects) {
         let mut shared = self.shared.lock().unwrap();
-        shared.prepared = Some((format.clone(), Arc::new(cfg)));
+        shared.prepared = Some((format.clone(), Arc::new(PlaybackSettings { config, phase_mode, playback_effects })));
     }
 }
 
@@ -417,6 +636,10 @@ impl Drop for Engine {
         if let Some(worker) = self.worker.take() { let _ = worker.join(); }
     }
 }
+
+// #######################################################
+// start the bundled audio daemon
+// #######################################################
 
 fn spawn_engine() -> std::io::Result<Child> {
     let dir: PathBuf = std::env::current_exe()?.parent().unwrap().into();
@@ -450,18 +673,19 @@ mod tests {
         let mut after = before.clone();
         after.convert_to_spline(48000.0);
         let after = Config::from_json(&serde_json::to_string(&after).unwrap()).unwrap();
-        let (before, _) = crate::listening::prepare(&before, None, true, 48000.0, 2);
-        let (mut after, _) = crate::listening::prepare(&after, None, true, 48000.0, 2);
+        let (before, _) = crate::listening::prepare(&before, None, true, 48000.0, 2, phase::Mode::Minimum);
+        let (mut after, _) = crate::listening::prepare(&after, None, true, 48000.0, 2, phase::Mode::Minimum);
         assert!(update_plan(Some(&before), &after, 2, 48000.0).unwrap().is_empty());
-        assert!(active_spline(&after).is_none());
+        assert!(phase::Filter::new(phase::Mode::Minimum, &after, 48000).is_none());
         after.bands[3].gain_db -= 2.0;
-        let (after, _) = crate::listening::prepare(&after, None, true, 48000.0, 2);
+        let (after, _) = crate::listening::prepare(&after, None, true, 48000.0, 2, phase::Mode::Minimum);
         let mut parametric = after.clone();
         parametric.convert_to_parametric();
-        let (parametric, _) = crate::listening::prepare(&parametric, None, true, 48000.0, 2);
+        let (parametric, _) = crate::listening::prepare(&parametric, None, true, 48000.0, 2, phase::Mode::Minimum);
         assert!(!parametric.spline);
-        assert!(active_spline(&after).is_some());
-        assert_eq!(active_spline(&parametric), active_spline(&after));
+        let spline = phase::Filter::new(phase::Mode::Minimum, &after, 48000);
+        assert!(spline.is_some());
+        assert!(phase::Filter::new(phase::Mode::Minimum, &parametric, 48000) == spline);
         assert_eq!(parametric.preamp_db, after.preamp_db);
         assert!(update_plan(Some(&after), &parametric, 2, 48000.0).unwrap().is_empty());
     }
@@ -526,18 +750,80 @@ mod tests {
     fn a_prepared_preset_is_scoped_to_the_output_and_audio_format() {
         let old = AudioFormat { channels: 2, sample_rate: 48000.0, output: Some("USB DAC".into()) };
         let mut state = Shared {
-            prepared: Some((old.clone(), Arc::new(Config::default()))),
+            prepared: Some((old.clone(), Arc::new(PlaybackSettings::default()))),
             ..Shared::default()
         };
         let new = AudioFormat { output: Some("Speakers".into()), ..old.clone() };
         assert!(state.prepared_for(&new).is_none());
         let other_rate = AudioFormat { sample_rate: 96000.0, ..new.clone() };
         assert!(state.prepared_for(&other_rate).is_none());
-        let new_cfg = Config { preamp_db: -6.0, ..Config::default() };
-        let new_cfg = Arc::new(new_cfg);
+        let new_cfg = Arc::new(PlaybackSettings {
+            config: Config { preamp_db: -6.0, ..Config::default() }, phase_mode: phase::Mode::Zero,
+            ..PlaybackSettings::default()
+        });
         state.prepared = Some((new.clone(), new_cfg.clone()));
-        assert_eq!(state.prepared_for(&new), Some(new_cfg));
+        assert!(Arc::ptr_eq(&state.prepared_for(&new).unwrap(), &new_cfg));
         assert!(state.prepared_for(&old).is_none());
+    }
+
+    #[test]
+    fn phase_switch_installs_only_the_selected_filter_before_enabling_eq() {
+        let format = AudioFormat { channels: 2, sample_rate: 48000.0, output: None };
+        let mut cfg = Config::default();
+        cfg.bands[0].gain_db = 6.0;
+        let minimum = PlaybackSettings { config: cfg.clone(), ..PlaybackSettings::default() };
+        let matched = PlaybackSettings { config: cfg.clone(), phase_mode: phase::Mode::Matched, ..PlaybackSettings::default() };
+        let zero = PlaybackSettings { config: cfg.clone(), phase_mode: phase::Mode::Zero, ..PlaybackSettings::default() };
+        let load = Command::SetConvolutionIr { path: "live-eq.wav".into() };
+        let matched_commands = playback_plan(Some(&minimum), &matched, &format, Some(load.clone())).unwrap();
+        assert!(matches!(matched_commands.as_slice(), [Command::SetConvolutionIr { .. }]));
+        let commands = playback_plan(Some(&minimum), &zero, &format, Some(load)).unwrap();
+        assert!(matches!(commands.as_slice(), [
+            Command::ApplyStateWithOutputEffects { enabled: false, bands, .. }, Command::ClearRouting,
+            Command::SetConvolutionIr { .. }, Command::SetPower { enabled: true },
+        ] if bands.is_empty()));
+
+        let commands = playback_plan(Some(&zero), &minimum, &format, Some(Command::ClearConvolutionIr)).unwrap();
+        assert!(matches!(commands.as_slice(), [
+            Command::ApplyStateWithOutputEffects { enabled: false, bands, .. }, Command::ClearRouting,
+            Command::ClearConvolutionIr, Command::SetPower { enabled: true },
+        ] if bands.len() == cfg.bands.len()));
+
+        cfg.bypass = true;
+        let bypass = PlaybackSettings { config: cfg, phase_mode: phase::Mode::Zero, ..PlaybackSettings::default() };
+        assert!(matches!(playback_plan(Some(&zero), &bypass, &format, Some(Command::ClearConvolutionIr)).unwrap().as_slice(),
+            [Command::SetPower { enabled: false }, Command::ClearConvolutionIr]));
+    }
+
+    #[test]
+    fn advanced_effects_survive_full_updates_and_change_without_replacing_the_filter() {
+        let format = AudioFormat { channels: 2, sample_rate: 48_000.0, output: Some("Headphones".into()) };
+        let off = PlaybackSettings::default();
+        let output = OutputEffects { room_amount: 0.0, limiter_enabled: true };
+        let high = PlaybackSettings {
+            playback_effects: PlaybackEffects { crossfeed: Crossfeed::new(100), output },
+            ..PlaybackSettings::default()
+        };
+        let load = apply_playback(&high, &format, Some("spline.wav".into())).unwrap();
+        assert!(matches!(load, Command::ApplyAdvancedPlayback { effects, output_effects, convolution: Some(_), .. }
+            if output_effects == output && effects.get(FxEffectId::Crossfeed) == (1.0, true)));
+        let full = playback_plan(None, &high, &format, None).unwrap();
+        assert!(matches!(&full[0], Command::ApplyStateWithOutputEffects { effects, output_effects, .. }
+            if *output_effects == output && effects.get(FxEffectId::Crossfeed) == (1.0, true)));
+        let live = playback_plan(Some(&off), &high, &format, None).unwrap();
+        assert!(matches!(live.as_slice(), [
+            Command::SetEffectIntensity { effect: FxEffectId::Crossfeed, value: 1.0 },
+            Command::SetEffectEnabled { effect: FxEffectId::Crossfeed, enabled: true },
+            Command::SetOutputEffects(installed),
+        ] if *installed == output));
+        let level = PlaybackSettings {
+            playback_effects: PlaybackEffects { crossfeed: Crossfeed::new(37), output },
+            ..PlaybackSettings::default()
+        };
+        let adjusted = playback_plan(Some(&high), &level, &format, None).unwrap();
+        assert!(matches!(adjusted.as_slice(), [
+            Command::SetEffectIntensity { effect: FxEffectId::Crossfeed, value: 0.37 },
+        ]));
     }
 
     #[test]
@@ -553,8 +839,8 @@ mod tests {
     #[test]
     #[ignore = "run with SIMPLEDARKEQ_TEST_ENGINE pointing to a compiled Windows daemon"]
     fn windows_daemon_accepts_full_sync_and_incremental_edits() {
-        use resonance_ipc::transport::{read_response, write_command};
-        use std::{fs, net::TcpStream, path::Path, process::Stdio, time::SystemTime};
+        use resonance_ipc::transport::{read_response, windows_endpoint, write_command};
+        use std::{fs, io::{Read, Write}, net::TcpStream, process::Stdio, time::SystemTime};
 
         struct TestDaemon {
             child: Child,
@@ -597,18 +883,24 @@ mod tests {
             .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null())
             .spawn().expect("start isolated daemon");
         let mut daemon = TestDaemon { child, directory };
-        fn connect(port_file: &Path) -> Option<TcpStream> {
-            let port = fs::read_to_string(port_file).ok()?.trim().parse::<u16>().ok()?;
-            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_millis(200)).ok()
-        }
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
-            if let Some(stream) = connect(&port_file) { break stream; }
+            if let Ok(stream) = windows_endpoint::connect(&port_file) { break stream; }
             assert!(Instant::now() < deadline, "isolated daemon did not start");
             thread::sleep(Duration::from_millis(20));
         };
         stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         stream.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        // A loopback connection that cannot authenticate receives no command reply.
+        let mut unauthorized = TcpStream::connect(stream.peer_addr().unwrap()).unwrap();
+        unauthorized.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        unauthorized.write_all(&windows_endpoint::Token::default()).unwrap();
+        match unauthorized.read(&mut [0]) {
+            Ok(0) => (),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => (),
+            result => panic!("unauthenticated connection was not closed: {result:?}"),
+        }
 
         let Response::State(initial) = exchange(&mut stream, Command::GetState) else { panic!("missing initial state"); };
         assert!(matches!(exchange(&mut stream, Command::SetOutputTarget { node_name: "missing SimpleDarkEQ test device".into() }), Response::Error(_)));

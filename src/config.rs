@@ -15,6 +15,10 @@ pub const MAX_NAME_BYTES: usize = 160;
 pub const MIN_FREQUENCY: f64 = 20.0;
 pub const MAX_FREQUENCY: f64 = 20000.0;
 
+// #######################################################
+// define editable EQ settings and preset data
+// #######################################################
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Band {
@@ -100,6 +104,10 @@ impl Band {
             slope_db_oct: 12, scope: BandScope::Stereo, dynamics: None }
     }
 }
+
+// #######################################################
+// validate, edit, and convert EQ settings
+// #######################################################
 
 impl Config {
     pub fn flat_spline() -> Self {
@@ -253,6 +261,10 @@ impl Config {
         true
     }
 
+    // #######################################################
+    // check preset values before using them
+    // #######################################################
+
     pub fn validate(&self) -> Result<(), String> {
         fn within(v: f64, lo: f64, hi: f64) -> bool { v.is_finite() && (lo..=hi).contains(&v) }
         if self.schema_version != 1 { return Err("Unsupported JSON schema version".into()); }
@@ -327,13 +339,24 @@ impl Config {
     }
 
     pub fn response(&self, frequencies: impl IntoIterator<Item = f64>, sample_rate: f64) -> Vec<f64> {
+        self.response_in_mode(frequencies, sample_rate, crate::phase::Mode::Minimum)
+    }
+
+    pub fn response_in_mode(&self, frequencies: impl IntoIterator<Item = f64>, sample_rate: f64, mode: crate::phase::Mode) -> Vec<f64> {
         let bands = self.parametric_bands();
+        let evaluate = |frequencies: &mut dyn Iterator<Item = f64>| {
+            if mode == crate::phase::Mode::Matched {
+                crate::matched::response_db(bands, frequencies, sample_rate)
+            } else {
+                parametric_response(bands, frequencies, sample_rate)
+            }
+        };
         let correction = self.spline_correction();
         if correction.iter().all(|point| point.gain_db == 0.0) {
-            return parametric_response(bands, frequencies, sample_rate);
+            return evaluate(&mut frequencies.into_iter());
         }
         let frequencies: Vec<_> = frequencies.into_iter().collect();
-        let mut response = parametric_response(bands, frequencies.iter().copied(), sample_rate);
+        let mut response = evaluate(&mut frequencies.iter().copied());
         for (db, frequency) in response.iter_mut().zip(frequencies) {
             *db += crate::spline::gain_at(&correction, frequency);
         }
@@ -447,6 +470,10 @@ fn parametric_response(bands: &[Band], frequencies: impl IntoIterator<Item = f64
     let bands: Vec<_> = bands.iter().map(Band::state).collect();
     resonance_ipc::fr::response_for_frequencies(&bands, frequencies, sample_rate)
 }
+
+// #######################################################
+// evaluate the original EQ beneath the spline
+// #######################################################
 
 impl SplineSource {
     fn point_gains(&self, points: &[Band]) -> Vec<f64> {

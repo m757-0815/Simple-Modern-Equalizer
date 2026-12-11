@@ -110,6 +110,7 @@ pub struct ProcessorChain {
     pub dynamic_boost: DynamicBoostEffect,
     pub bass: BassBoostEffect,
     pub crossfeed: CrossfeedEffect,
+    pub limiter: crate::output_effects::Limiter,
     /// Final-stage TPDF dither (off by default → bit-exact).
     pub dither: DitherStage,
     /// Optional output remap applied *after* EQ + effects, mapping the `channels`
@@ -136,6 +137,14 @@ impl ProcessorChain {
         ProcessorChainBuilder::default()
     }
 
+    pub fn set_power(&mut self, enabled: bool) {
+        if self.enabled && !enabled {
+            // Delay lines should never replay their old samples after bypass.
+            self.limiter.reset();
+        }
+        self.enabled = enabled;
+    }
+
     /// Process an interleaved buffer of f64 samples in place.
     pub fn process(&mut self, buf: &mut [f64]) {
         if !self.enabled || buf.is_empty() {
@@ -144,11 +153,19 @@ impl ProcessorChain {
 
         let channels = self.channels;
 
-        if self.preamp_db != 0.0 {
-            let gain = db_to_linear(self.preamp_db);
-            for s in buf.iter_mut() {
-                *s *= gain;
+        let preamp_gain = if self.preamp_db == 0.0 { 1.0 } else { db_to_linear(self.preamp_db) };
+        let apply_preamp = |buf: &mut [f64]| {
+            if preamp_gain != 1.0 {
+                for sample in buf {
+                    *sample *= preamp_gain;
+                }
             }
+        };
+        // A standalone FIR is linear. Keep its buffered input independent
+        // of gain so live headroom changes reach its output immediately.
+        let preamp_after_convolution = self.filters.is_empty() && self.convolution.enabled();
+        if !preamp_after_convolution {
+            apply_preamp(buf);
         }
 
         // Linear phase engages only with a loaded kernel (see `eq_fir` docs).
@@ -347,14 +364,16 @@ impl ProcessorChain {
             }
         }
         self.convolution.process(buf, channels);
+        if preamp_after_convolution {
+            apply_preamp(buf);
+        }
         self.fidelity.process(buf, channels);
         self.ambience.process(buf, channels);
         self.surround.process(buf, channels);
         self.dynamic_boost.process(buf, channels);
         self.bass.process(buf, channels);
-        // Crossfeed narrows the final stereo image, so it runs last — after every
-        // other effect (including Surround, which widens it) has shaped the sound.
         self.crossfeed.process(buf, channels);
+        self.limiter.process(buf, channels);
         // Dither is the very last stage, right before the output truncation.
         self.dither.apply(buf, channels);
     }
@@ -467,7 +486,14 @@ impl ProcessorChain {
         self.dynamic_boost.reset();
         self.bass.reset();
         self.crossfeed.reset();
+        self.limiter.reset();
         self.dither.reset();
+    }
+
+    fn rebind_output_effects(&mut self, channels: usize, rate: f64) {
+        let limiter = self.limiter.enabled();
+        self.limiter = crate::output_effects::Limiter::new(channels, rate);
+        self.limiter.set_enabled(limiter);
     }
 
     /// Rebind every sample-rate-dependent coefficient to a new output rate.
@@ -507,6 +533,7 @@ impl ProcessorChain {
             carry_settings(&self.dynamic_boost, DynamicBoostEffect::new(sample_rate));
         self.bass = carry_settings(&self.bass, BassBoostEffect::new(ch, sample_rate));
         self.crossfeed = carry_settings(&self.crossfeed, CrossfeedEffect::new(ch, sample_rate));
+        self.rebind_output_effects(ch, sample_rate);
     }
 
     /// Rebind every channel-count-dependent buffer to a new processing channel
@@ -534,6 +561,7 @@ impl ProcessorChain {
         self.dynamic_boost = carry_settings(&self.dynamic_boost, DynamicBoostEffect::new(sr));
         self.bass = carry_settings(&self.bass, BassBoostEffect::new(channels, sr));
         self.crossfeed = carry_settings(&self.crossfeed, CrossfeedEffect::new(channels, sr));
+        self.rebind_output_effects(channels, sr);
         self.dither.set_channels(channels);
     }
 
@@ -671,6 +699,7 @@ impl ProcessorChainBuilder {
             dynamic_boost: DynamicBoostEffect::new(sr),
             bass: BassBoostEffect::new(channels, sr),
             crossfeed: CrossfeedEffect::new(channels, sr),
+            limiter: crate::output_effects::Limiter::new(channels, sr),
             dither: DitherStage::new(channels),
             routing: None,
             audition: None,
@@ -1007,6 +1036,26 @@ mod tests {
     }
 
     #[test]
+    fn preamp_changes_reach_an_active_standalone_fir_without_rebuffering() {
+        use crate::convolution::{BLOCK, IrData};
+
+        let rate = 48_000.0;
+        let mut chain = ProcessorChain::builder().channels(1).sample_rate(rate).build();
+        let mut taps = vec![0.0; 4 * BLOCK + 1];
+        taps[4 * BLOCK] = 1.0;
+        chain.convolution.load_ir(std::sync::Arc::new(IrData {
+            name: "test-delay".into(), path: String::new(), sample_rate: rate,
+            channels: vec![taps],
+        })).unwrap();
+        chain.process(&mut vec![0.5; 6 * BLOCK]);
+        chain.preamp_db = -6.0;
+        let mut output = vec![0.5; BLOCK];
+        chain.process(&mut output);
+        let expected = 0.5 * db_to_linear(-6.0);
+        assert!(output.iter().all(|sample| (sample - expected).abs() < 1e-9));
+    }
+
+    #[test]
     fn reset_restarts_the_dither_sequence() {
         // A reset is a hard restart: a chain that has already dithered must, once
         // reset, produce exactly what a fresh chain produces (the e2e harness
@@ -1057,7 +1106,9 @@ mod tests {
         assert_eq!(buf, input);
     }
 
-    // ── Mid/side band scope ─────────────────────────────────────────────────
+    // #######################################################
+    // Mid/side band scope
+    // #######################################################
 
     fn ms_chain(scope: crate::filter::BandScope) -> ProcessorChain {
         use crate::filter::{ApoFilter, FilterType};
@@ -1180,7 +1231,9 @@ mod tests {
         );
     }
 
-    // ── Dynamic EQ in the chain ─────────────────────────────────────────────
+    // #######################################################
+    // Dynamic EQ in the chain
+    // #######################################################
 
     /// A 1 kHz Peaking band (gain 0) with a −6 dB dynamics cut engaging at
     /// −25 dBFS, plus the given scope/mask.
@@ -1334,7 +1387,9 @@ mod tests {
         }
     }
 
-    // ── Linear-phase mode ───────────────────────────────────────────────────
+    // #######################################################
+    // Linear-phase mode
+    // #######################################################
 
     /// Build a stereo chain with the given bands, render + load the FIR and
     /// switch to Linear.
@@ -1500,7 +1555,9 @@ mod tests {
         assert_eq!(chain.eq_fir_latency_frames(), 0);
     }
 
-    // ── Click-free phase-mode transitions ───────────────────────────────────
+    // #######################################################
+    // Click-free phase-mode transitions
+    // #######################################################
 
     /// Feed a continuous low-frequency sine block-by-block, flipping something
     /// mid-stream; the largest sample-to-sample step in the output bounds the

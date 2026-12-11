@@ -7,8 +7,10 @@ mod fit;
 mod graph;
 mod listening;
 mod live;
+mod matched;
 mod monitor;
 mod now_playing;
+mod phase;
 mod plot_canvas;
 mod presets;
 mod scope;
@@ -22,7 +24,7 @@ mod ui_tests;
 
 use config::Config;
 use plot_canvas::RasterSize;
-use presets::{DisplayPreferences, Preferences, Preset};
+use presets::{Crossfeed, DisplayPreferences, Preferences, Preset};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel};
 use std::{cell::RefCell, collections::VecDeque, fs, path::{Path, PathBuf}, rc::Rc, sync::mpsc, time::{Duration, Instant}};
 slint::include_modules!();
@@ -59,6 +61,10 @@ enum PresetLoad {
     Apo(PathBuf),
 }
 
+// #######################################################
+// keep track of tuning, presets, and playback state
+// #######################################################
+
 struct App {
     cfg: Config,
     simple: simple::SimpleSettings,
@@ -78,6 +84,7 @@ struct App {
     drag_origin: Option<graph::BandDrag>,
     pending_band_removal: Option<(Config, Config)>,
     pending_preset_load: Option<PresetLoad>,
+    pending_preset_deletion: Option<String>,
     plot_spectrum: Vec<f32>,
     format: Option<engine::AudioFormat>,
     undo: VecDeque<UndoState>,
@@ -169,7 +176,7 @@ impl App {
         } else if changed {
             let (rate, channels) = self.format.as_ref().map_or((48000.0, 2), |format| (format.sample_rate, format.channels));
             let active = Config { bypass: false, ..self.cfg.clone() };
-            let automatic = listening::prepare(&active, None, true, rate, channels).0.preamp_db;
+            let automatic = listening::prepare(&active, None, true, rate, channels, self.preferences.phase_mode).0.preamp_db;
             let manual = automatic.max(-config::MANUAL_PREAMP_LIMIT_DB);
             if manual != self.cfg.preamp_db {
                 self.cfg.preamp_db = manual;
@@ -197,6 +204,58 @@ impl App {
         Ok(())
     }
 
+    fn set_phase_mode(&mut self, mode: phase::Mode) -> Result<(), String> {
+        if mode != self.preferences.phase_mode {
+            let mut preferences = self.preferences.clone();
+            preferences.phase_mode = mode;
+            preferences.save(&self.directory)?;
+            self.preferences = preferences;
+            self.apply_audio();
+        }
+        Ok(())
+    }
+
+    fn crossfeed_output(&self) -> Option<&str> {
+        let format = self.format.as_ref()?;
+        format.output.as_deref().filter(|_| format.channels >= 2)
+    }
+
+    fn crossfeed(&self) -> Crossfeed {
+        self.crossfeed_output().and_then(|output| self.preferences.headphone_crossfeed.get(output))
+            .copied().unwrap_or_default()
+    }
+
+    fn playback_effects(&self) -> engine::PlaybackEffects {
+        engine::PlaybackEffects {
+            crossfeed: self.crossfeed(),
+            output: resonance_ipc::OutputEffects {
+                room_amount: 0.0,
+                limiter_enabled: self.preferences.limiter_enabled,
+            },
+        }
+    }
+
+    fn set_advanced_effects(&mut self, crossfeed: Crossfeed, limiter: bool) -> bool {
+        let before = self.playback_effects();
+        if before.crossfeed != crossfeed && let Some(output) = self.crossfeed_output().map(str::to_owned) {
+            if crossfeed.percent() == 0 {
+                self.preferences.headphone_crossfeed.remove(&output);
+            } else {
+                self.preferences.headphone_crossfeed.insert(output, crossfeed);
+            }
+        }
+        self.preferences.limiter_enabled = limiter;
+
+        let after = self.playback_effects();
+        if before == after {
+            return false;
+        }
+        if let Some(format) = &self.format {
+            self.engine.submit(format, self.effective.clone(), self.preferences.phase_mode, after);
+        }
+        true
+    }
+
     fn apply_audio(&mut self) {
         // Keep the saved Standard bands intact while only Simple tone filters are active.
         let (rate, channels) = self.format.as_ref().map_or((48000.0, 2), |format| (format.sample_rate, format.channels));
@@ -204,11 +263,11 @@ impl App {
             self.simple.config(self.cfg.bypass, self.preferences.simple_auto_headroom, self.cfg.balance)
         } else {
             let (b, a) = listening::prepare(&self.cfg, self.reference.as_ref(),
-                self.preferences.auto_headroom, rate, channels);
+                self.preferences.auto_headroom, rate, channels, self.preferences.phase_mode);
             if self.listening_to_a { a.unwrap_or(b) } else { b }
         };
         if let Some(format) = &self.format {
-            self.engine.submit(format, config.clone());
+            self.engine.submit(format, config.clone(), self.preferences.phase_mode, self.playback_effects());
         }
         self.effective = config;
     }
@@ -280,6 +339,39 @@ impl App {
         Ok(())
     }
 
+    fn remove_preset(&mut self, id: &str) -> Result<Option<String>, String> {
+        let index = self.presets.iter().position(|preset| preset.id() == id)
+            .ok_or("This preset is no longer available.")?;
+        let custom = self.presets[index].is_custom();
+        let unlink_active = self.active_output.as_ref().and_then(|output| self.preferences.outputs.get(output))
+            .is_some_and(|linked| linked == id);
+        let mut preferences = self.preferences.clone();
+        preferences.outputs.retain(|_, linked| linked != id);
+        let links_changed = preferences.outputs != self.preferences.outputs;
+        if custom {
+            self.presets[index].delete_file()?;
+        } else {
+            preferences.hidden_builtin_presets.insert(id.to_owned());
+            preferences.save(&self.directory)?;
+        }
+
+        self.preferences = preferences;
+        self.presets.remove(index);
+        remap_preset_selection(index, &mut self.selected, &mut self.edited);
+        if unlink_active {
+            self.fallback = None;
+        } else if let Some((_, selected, edited)) = &mut self.fallback {
+            remap_preset_selection(index, selected, edited);
+        }
+        for previous in &mut self.undo {
+            remap_preset_selection(index, &mut previous.selected, &mut previous.edited);
+        }
+        self.pending_preset_load = None;
+        // The custom file is already gone. Keep the editor and list consistent
+        // even if persisting the now-inactive output links fails.
+        Ok(if custom && links_changed { self.preferences.save(&self.directory).err() } else { None })
+    }
+
     fn change_output(&mut self, id: Option<String>) {
         if self.active_output == id {
             return;
@@ -292,6 +384,7 @@ impl App {
         }
         self.active_output = id;
         self.pending_preset_load = None;
+        self.pending_preset_deletion = None;
         self.reference = None;
         self.listening_to_a = false;
         if let Some(index) = preset_index {
@@ -306,6 +399,17 @@ impl App {
             self.selected = selected;
             self.edited = edited;
         }
+    }
+}
+
+fn remap_preset_selection(removed: usize, selection: &mut Option<usize>, edited: &mut bool) {
+    match *selection {
+        Some(index) if index == removed => {
+            *selection = None;
+            *edited = true;
+        }
+        Some(index) if index > removed => *selection = Some(index - 1),
+        _ => {}
     }
 }
 
@@ -337,6 +441,27 @@ fn band_row(cfg: &Config, index: usize, decimals: usize) -> BandRow {
     }
 }
 
+// #######################################################
+// draw the graph and update its appearance
+// #######################################################
+
+fn frequency_tick(frequency: u32, position: f32) -> FrequencyTick {
+    let label = match frequency {
+        20 => "20 Hz".into(),
+        20000 => "20 kHz".into(),
+        1000.. => format!("{}k", frequency / 1000).into(),
+        _ => frequency.to_string().into(),
+    };
+    FrequencyTick { position, label }
+}
+
+fn update_eq_frequency_ticks(ui: &MainWindow) {
+    let ticks = graph::FREQUENCY_LABELS.into_iter()
+        .map(|frequency| frequency_tick(frequency, graph::frequency_position(f64::from(frequency)) as f32))
+        .collect::<Vec<_>>();
+    ui.set_eq_frequency_ticks(Rc::new(VecModel::from(ticks)).into());
+}
+
 fn draw_eq_graph(ui: &MainWindow, app: &mut App) {
     if app.simple.active {
         return;
@@ -349,6 +474,7 @@ fn draw_eq_graph(ui: &MainWindow, app: &mut App) {
     let overlay = if ui.get_show_eq_spectrum() { &app.plot_spectrum[..] } else { &[] };
     app.plot.set_colors(app.preferences.colors);
     app.plot.set_range(ui.get_eq_range_db());
+    app.plot.set_phase_mode(app.preferences.phase_mode);
     if let Some(frame) = app.plot.frame(&app.effective, overlay, rate, size) {
         ui.set_graph(slint::Image::from_rgba8(frame));
         let (bottom, top) = app.plot.output_bounds();
@@ -403,6 +529,16 @@ fn keep_widget_accent(ui: &MainWindow) -> slint::private_unstable_api::re_export
     tracker
 }
 
+// #######################################################
+// keep the controls aligned with the active tuning
+// #######################################################
+
+fn update_advanced_controls(ui: &MainWindow, app: &App) {
+    ui.set_crossfeed_available(app.crossfeed_output().is_some());
+    ui.set_crossfeed_percent(f32::from(app.crossfeed().percent()));
+    ui.set_limiter_enabled(app.preferences.limiter_enabled);
+}
+
 fn update_controls(ui: &MainWindow, app: &App) {
     let cfg = if app.listening_to_a { app.reference.as_ref().unwrap_or(&app.cfg) } else { &app.cfg };
     ui.set_graph_edited(app.edited && !app.listening_to_a);
@@ -413,6 +549,7 @@ fn update_controls(ui: &MainWindow, app: &App) {
     ui.set_balance(cfg.balance as f32);
     ui.set_balance_label(if cfg.balance.abs() < 0.005 { "Centered".into() }
         else { format!("{} {:.0}%", if cfg.balance < 0.0 { "Left" } else { "Right" }, cfg.balance.abs() * 100.0).into() });
+    update_advanced_controls(ui, app);
     ui.set_bypass(app.cfg.bypass);
     ui.set_show_live_view(app.cfg.show_live_view);
     ui.set_spline_eq(cfg.spline);
@@ -428,6 +565,20 @@ fn update_controls(ui: &MainWindow, app: &App) {
     ui.set_output_mapping(mapped.and_then(|id| app.presets.iter().find(|preset| preset.id() == *id))
         .map(|preset| preset.config.name.clone()).unwrap_or_default().into());
     ui.set_can_unassign(mapped.is_some() && output_ready);
+}
+
+fn update_phase_setting(ui: &MainWindow, app: &App) {
+    let rate = app.fit_rate();
+    let details = phase::Mode::OPTIONS.map(|mode| {
+        if mode == phase::Mode::Matched {
+            let delay = matched::latency_ms(rate);
+            format!("Adds about {delay:.1} ms of EQ buffering.")
+        } else {
+            mode.delay_budget_ms().map(|delay| format!("Adds up to {delay} ms of EQ buffering.")).unwrap_or_default()
+        }
+    });
+    ui.set_phase_mode_details(text_model(details));
+    ui.set_phase_mode_index(app.preferences.phase_mode.index());
 }
 
 fn refresh_band_rows(ui: &MainWindow, cfg: &Config) {
@@ -492,6 +643,10 @@ fn refresh_preset_names(ui: &MainWindow, app: &App) {
     ui.set_presets(text_model(app.presets.iter().map(|p| p.config.name.clone())));
 }
 
+// #######################################################
+// load and protect preset edits
+// #######################################################
+
 fn load_preset(ui: &MainWindow, app: &mut App, load: PresetLoad) {
     let previous = app.undo_state();
     match load {
@@ -539,6 +694,35 @@ fn resolve_preset_load(ui: &MainWindow, app: &mut App, confirmed: bool) {
         load_preset(ui, app, load);
     }
 }
+
+fn request_preset_deletion(ui: &MainWindow, app: &mut App, index: usize) {
+    if let Some(preset) = app.presets.get(index) {
+        app.pending_preset_deletion = Some(preset.id());
+        ui.invoke_warn_preset_deletion(preset.config.name.as_str().into(), preset.is_custom());
+    }
+}
+
+fn resolve_preset_deletion(ui: &MainWindow, app: &mut App, confirmed: bool) -> Result<(), String> {
+    let Some(id) = app.pending_preset_deletion.take().filter(|_| confirmed) else { return Ok(()) };
+    match app.remove_preset(&id) {
+        Ok(link_error) => {
+            refresh_preset_names(ui, app);
+            update_controls(ui, app);
+            let message = link_error.map_or_else(|| "Preset removed.".to_owned(), |error|
+                format!("Preset removed. Could not save the output links ({error})."));
+            ui.set_notice(message.into());
+            Ok(())
+        }
+        Err(error) => {
+            app.pending_preset_deletion = Some(id);
+            Err(error)
+        }
+    }
+}
+
+// #######################################################
+// apply an edit and finish any pending curve fit
+// #######################################################
 
 fn commit(ui: &MainWindow, app: &mut App, candidate: Config) {
     commit_edit(ui, app, candidate, None);
@@ -652,6 +836,10 @@ fn edit_band(ui: &MainWindow, app: &mut App, index: i32, group: Option<EditGroup
     }
 }
 
+// #######################################################
+// find window bounds and load local settings
+// #######################################################
+
 fn fit_initial_window(window: &slint::Window) {
     use slint::winit_030::{EventResult, WinitWindowAccessor, winit::event::WindowEvent};
 
@@ -727,6 +915,10 @@ fn configure_color_picker(ui: &MainWindow) {
     });
 }
 
+// #######################################################
+// start the app and connect it to the sound engine
+// #######################################################
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Resolve desktop autostart before isolating the engine's config.
     #[cfg(target_os = "linux")]
@@ -763,35 +955,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("RESONANCE_SOCKET", engine_socket);
         std::env::set_var("XDG_CONFIG_HOME", directory.join("engine-config"));
     }
-    let flat = Config::flat_spline();
-    let mut presets = vec![Preset::builtin(flat.clone())];
-    let examples: Vec<Config> = serde_json::from_str(include_str!("../presets/catalog.json"))?;
-    for mut cfg in examples {
-        cfg.validate().map_err(std::io::Error::other)?;
-        cfg.sort_bands();
-        presets.push(Preset::builtin(cfg));
-    }
+    let mut presets = Preset::bundled().map_err(std::io::Error::other)?;
+    let flat = presets[0].config.clone();
     let mut cfg = read_config(&directory.join("current.json")).unwrap_or_else(|_| flat.clone());
     if cfg.bands == Config::default().bands && cfg.name == flat.name && !cfg.spline {
         cfg.bands = flat.bands;
         cfg.spline = true;
     }
     Preset::restore_builtin_name(&presets, &mut cfg);
+    let preferences: Preferences = storage::read_text(&directory.join("preferences.json")).ok()
+        .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+    presets.retain(|preset| !preferences.hidden_builtin_presets.contains(&preset.id()));
     presets.extend(Preset::load_custom(&directory.join("presets"))?);
     let selected = presets.iter().position(|preset| preset_matches_config(&preset.config, &cfg));
     let edited = selected.is_none();
-    let preferences: Preferences = storage::read_text(&directory.join("preferences.json")).ok()
-        .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
     let simple: simple::SimpleSettings = storage::read_text(&directory.join("simple.json")).ok()
         .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
     let initial = if simple.active { simple.config(cfg.bypass, preferences.simple_auto_headroom, cfg.balance) } else {
-        listening::prepare(&cfg, None, preferences.auto_headroom, 48000.0, 2).0
+        listening::prepare(&cfg, None, preferences.auto_headroom, 48000.0, 2, preferences.phase_mode).0
     };
     let app = Rc::new(RefCell::new(App { engine: engine::Engine::start(&directory), cfg, simple, presets,
         selected, preferences, active_output: None, fallback: None, reference: None, listening_to_a: false,
         effective: initial,
         outputs: vec![], directory, edited, plot: graph::GraphCache::default(), drag_origin: None,
-        pending_band_removal: None, pending_preset_load: None, plot_spectrum: vec![], format: None,
+        pending_band_removal: None, pending_preset_load: None, pending_preset_deletion: None,
+        plot_spectrum: vec![], format: None,
         undo: VecDeque::new(), edit_group: None, pending_fit: None, fit_cache: fit::Cache::default() }));
     let ui = MainWindow::new()?;
     #[cfg(target_os = "linux")]
@@ -814,18 +1002,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_license_text(include_str!("../LICENSE").into());
     apply_colors(&ui, app.borrow().preferences.colors);
     let _widget_accent = keep_widget_accent(&ui);
-    let frequency_ticks = live::frequency_ticks().map(|(frequency, position)| {
-        let label = match frequency {
-            20 => "20 Hz".into(),
-            20000 => "20 kHz".into(),
-            1000.. => format!("{}k", frequency / 1000).into(),
-            _ => frequency.to_string().into(),
-        };
-        FrequencyTick { position, label }
-    }).collect::<Vec<_>>();
+    let frequency_ticks = live::frequency_ticks().map(|(frequency, position)| frequency_tick(frequency, position))
+        .collect::<Vec<_>>();
     ui.set_live_frequency_ticks(Rc::new(VecModel::from(frequency_ticks)).into());
     ui.set_eq_range_db(app.borrow().preferences.eq_range_db());
+    update_eq_frequency_ticks(&ui);
     update_controls(&ui, &app.borrow());
+    update_phase_setting(&ui, &app.borrow());
     draw_eq_graph(&ui, &mut app.borrow_mut());
     {
         let state = app.borrow();
@@ -835,7 +1018,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ui.set_live_mode(display.live_mode_index());
         ui.set_show_band_list(display.band_list);
         ui.set_show_levels(display.levels);
+        ui.set_show_advanced(display.advanced);
         ui.set_show_clipping(display.clipping);
+        ui.set_show_limiter_overlay(display.limiter_overlay);
         ui.set_show_preset_button(display.preset_button);
         ui.set_show_eq_spectrum(display.eq_spectrum);
         ui.set_simple_layout(state.simple.active);
@@ -856,6 +1041,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }});
         }};
     }
+
+    // #######################################################
+    // connect layout and EQ editor controls
+    // #######################################################
+
     on_ui_action!(on_change_layout, |w, a, simple| {
         if a.simple.active != simple {
             a.remember_current(None);
@@ -945,6 +1135,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         c.balance = f64::from(value);
         commit_edit(&w, &mut a, c, Some(EditGroup::Balance));
     });
+    {
+        let save_timer = slint::Timer::default();
+        let save_state = app.clone();
+        on_ui_action!(on_change_advanced_effects, |w, a, | {
+            let crossfeed = Crossfeed::new(w.get_crossfeed_percent().round() as u8);
+            let changed = a.set_advanced_effects(crossfeed, w.get_limiter_enabled());
+            update_advanced_controls(&w, &a);
+            if changed {
+                // Apply each slider change live and save after the slider settles.
+                let weak = w.as_weak();
+                let state = save_state.clone();
+                save_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(250), move || {
+                    let a = state.borrow();
+                    if let Err(error) = a.preferences.save(&a.directory) && let Some(w) = weak.upgrade() {
+                        w.set_notice(error.into());
+                    }
+                });
+            }
+        });
+    }
     on_ui_action!(on_change_bypass, |w, a, value| {
         if a.cfg.bypass != value {
             a.remember_current(None);
@@ -1074,7 +1284,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             a.edit_group = None;
             let hit = graph::hit_band(&a.plot.dots, x.into(), y.into(), width.into(), height.into());
             a.drag_origin = hit.and_then(|index| a.cfg.bands.get(index).map(|band| {
-                graph::BandDrag::new(index, band).with_axis(a.plot.axis)
+                graph::BandDrag::new(index, band).with_gain_axis(a.plot.axis)
             }));
             a.drag_origin.map_or(-1, |drag| drag.index as i32)
         });
@@ -1115,6 +1325,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     on_ui_action!(on_resolve_preset_load, |w, a, confirmed| {
         resolve_preset_load(&w, &mut a, confirmed);
     });
+    on_ui_action!(on_request_preset_deletion, |w, a, index| {
+        request_preset_deletion(&w, &mut a, index as usize);
+    });
+    {
+        let weak = ui.as_weak();
+        let app = app.clone();
+        ui.on_resolve_preset_deletion(move |confirmed| {
+            let Some(w) = weak.upgrade() else { return "".into() };
+            resolve_preset_deletion(&w, &mut app.borrow_mut(), confirmed).err().unwrap_or_default().into()
+        });
+    }
     {
         let weak = ui.as_weak();
         let app = app.clone();
@@ -1202,6 +1423,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         apply_and_update_controls(&w, &mut a);
     });
+
+    // #######################################################
+    // connect A/B comparison and file actions
+    // #######################################################
+
     on_ui_action!(on_capture_a, |w, a, | {
         a.reference = Some(a.cfg.clone());
         a.listening_to_a = false;
@@ -1221,6 +1447,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let target = if index <= 0 { None } else { a.outputs.get(index as usize - 1).cloned() };
         a.engine.shared.lock().unwrap().target = Some(target);
         w.set_status("Switching output…".into());
+    });
+    on_ui_action!(on_change_phase_mode, |w, a, index| {
+        if let Some(&mode) = phase::Mode::OPTIONS.get(index as usize) {
+            let error = a.set_phase_mode(mode).err().unwrap_or_default();
+            w.set_phase_mode_error(error.into());
+        }
+        update_phase_setting(&w, &a);
+        update_controls(&w, &a);
+        draw_eq_graph(&w, &mut a);
     });
     on_ui_action!(on_import_apo, |w, a, | {
         if let Some(path) = rfd::FileDialog::new()
@@ -1250,6 +1485,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
+    // #######################################################
+    // refresh the UI from the audio and media workers
+    // #######################################################
+
     let weak = ui.as_weak(); let timer_state = app.clone();
     let live_meters = RefCell::new(live::LiveMeters::default());
     let monitor_plots = RefCell::new(monitor::Plots::default());
@@ -1257,6 +1496,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ui.set_has_now_playing(cfg!(any(windows, target_os = "linux")));
     let media_updates = now_playing::subscribe();
     let engine_state = app.borrow().engine.shared.clone();
+
+    // #######################################################
+    // connect the true-peak reset control
+    // #######################################################
+
+    let true_peak_display = Rc::new(RefCell::new(None::<live::TruePeakDisplay>));
+    ui.on_reset_true_peak({
+        let display = true_peak_display.clone();
+        let engine = engine_state.clone();
+        move || {
+            if let Some(display) = display.borrow_mut().as_mut() {
+                display.reset_maximum();
+            }
+            // Clear readings that were collected before the reset but have yet to be displayed.
+            let mut shared = engine.lock().unwrap();
+            shared.true_peaks = None;
+            shared.reset_true_peak = true;
+        }
+    });
     let mut stereo_levels = [-60.0; 2];
     let mut last_frame = Instant::now();
     let mut next_control = last_frame;
@@ -1264,6 +1522,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut next_media_refresh = last_frame;
     let mut display_interval = live::display_interval(None);
     let mut clip_until = Instant::now();
+    let mut limiter_until = None;
     let timer = Rc::new(slint::Timer::default());
     let timer_ref = Rc::downgrade(&timer);
     timer.start(slint::TimerMode::Repeated, display_interval, move || {
@@ -1283,12 +1542,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let show_eq_graph = visible && !a.simple.active;
         let eq_spectrum = show_eq_graph && w.get_show_eq_spectrum();
         let monitor_clipping = visible && w.get_show_clipping();
-        let (control, stereo_rms, waveform, monitor_signal) = {
+        let limiter_overlay = show_eq_graph && w.get_show_limiter_overlay()
+            && w.get_limiter_enabled() && !a.cfg.bypass;
+        let true_peak_active = show_live_view && mode == live::TRUE_PEAK_MODE;
+        let (control, stereo_rms, waveform, monitor_signal, true_peaks) = {
             let mut shared = engine_state.lock().unwrap();
-            shared.monitor_mode = (show_live_view && matches!(mode, live::BEFORE_AFTER_MODE | live::STEREO_FIELD_MODE))
+            shared.monitor_mode = (show_live_view && matches!(mode, live::BEFORE_AFTER_MODE | live::STEREO_FIELD_MODE | live::TRUE_PEAK_MODE))
                 .then_some(mode);
             shared.meter_capture_requested = cfg!(windows) && show_live_view && mode == live::STEREO_LEVEL_MODE;
             shared.scope_requested = show_live_view && mode == scope::MODE;
+            shared.limiter_overlay_requested = limiter_overlay;
+            if !limiter_overlay {
+                shared.limiter_hit = None;
+            }
             shared.spectrum_requested = if show_live_view && mode == live::BARS_MODE {
                 Some(spectrum::Resolution::Detailed)
             } else if eq_spectrum {
@@ -1319,17 +1585,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     (meters, engine::AudioFormat::from(state), outputs, state.preferred_output.clone(), label)
                 });
-                Some((snapshot, shared.status.clone(), std::mem::take(&mut shared.clipped), clip_spectrum))
+                Some((snapshot, shared.status.clone(), std::mem::take(&mut shared.clipped), clip_spectrum,
+                    shared.limiter_reduction_db, shared.limiter_hit.take()))
             } else { None };
             let waveform = if shared.scope_requested { shared.scope_samples.clone() } else { None };
             let signal = shared.monitor_signal.as_ref()
                 .filter(|signal| shared.monitor_mode.is_some_and(|mode| signal.has_mode(mode)))
                 .cloned();
-            (control, stereo_rms, waveform, signal)
+            (control, stereo_rms, waveform, signal, shared.true_peaks.take())
         };
-        if let Some((snapshot, status, clipped, clip_spectrum)) = control {
+        if let Some((snapshot, status, clipped, clip_spectrum, limiter_reduction, limiter_hit)) = control {
             let connection_changed = w.get_connected() != snapshot.is_some();
             w.set_status(status.into()); w.set_connected(snapshot.is_some());
+            let reduction = if w.get_connected() && w.get_limiter_enabled() && !a.cfg.bypass {
+                limiter_reduction.abs()
+            } else { 0.0 };
+            w.set_limiter_reduction_label(format!("{:.1} dB reduction", reduction).into());
+            if !limiter_overlay || !snapshot.as_ref().is_some_and(|(_, format, ..)| a.format.as_ref() == Some(format)) {
+                limiter_until = None;
+            } else if let Some(hit) = limiter_hit {
+                limiter_until = Some(hit.time + Duration::from_millis(900));
+                w.set_limiter_graph_label(format!("Limiter −{:.1} dB", hit.reduction_db).into());
+                let regions = hit.regions.into_iter().map(|(start, end)| FrequencyRegion { start, end }).collect::<Vec<_>>();
+                w.set_limiter_regions(Rc::new(VecModel::from(regions)).into());
+            }
+            if limiter_until.is_none_or(|until| now >= until) && w.get_limiter_graph_label() != "" {
+                w.set_limiter_graph_label("".into());
+                w.set_limiter_regions(ModelRc::default());
+            }
             if let Some((meters, format, ..)) = &snapshot {
                 if a.format.as_ref() != Some(format) {
                     loudness.clear();
@@ -1345,7 +1628,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if clipped {
                     clip_until = Instant::now() + Duration::from_secs(2);
                     if monitor_clipping {
-                        let regions = spectrum::clip_regions(&clip_spectrum);
+                        let regions = spectrum::dominant_regions(&clip_spectrum);
                         if a.simple.active {
                             let [bass, mid, treble] = simple::clipping_controls(&regions);
                             w.set_simple_clipping(ToneClipping { bass, mid, treble });
@@ -1375,6 +1658,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if update {
                     a.apply_audio();
                     update_controls(&w, &a);
+                    update_phase_setting(&w, &a);
                 }
                 if w.get_active_output_label() == "" {
                     w.set_can_assign(false);
@@ -1407,7 +1691,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 });
             }
         }
-        if show_live_view && mode == live::STEREO_LEVEL_MODE {
+        // A new visit to True Peak starts a new maximum.
+        if !true_peak_active {
+            true_peak_display.borrow_mut().take();
+        }
+        if true_peak_active {
+            let mut display = true_peak_display.borrow_mut();
+            let ([left, right], [max_left, max_right]) = display.get_or_insert_with(live::TruePeakDisplay::default)
+                .update(true_peaks, elapsed);
+            w.set_true_peak_left(left);
+            w.set_true_peak_right(right);
+            w.set_true_peak_max_left(max_left);
+            w.set_true_peak_max_right(max_right);
+        } else if show_live_view && mode == live::STEREO_LEVEL_MODE {
             let [left, right] = live::smooth_stereo(&mut stereo_levels, stereo_rms, elapsed);
             w.set_left_level_dbfs(left);
             w.set_right_level_dbfs(right);
@@ -1477,7 +1773,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         live_mode: ui.get_live_mode() + 2,
         band_list: ui.get_show_band_list(),
         levels: ui.get_show_levels(),
+        advanced: ui.get_show_advanced(),
         clipping: ui.get_show_clipping(),
+        limiter_overlay: ui.get_show_limiter_overlay(),
         preset_button: ui.get_show_preset_button(),
         eq_spectrum: ui.get_show_eq_spectrum(),
     };
@@ -1489,6 +1787,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_effects_are_saved_for_each_output() {
+        let mut app = app_for_preset_tests(Config::default());
+        let mut format = engine::AudioFormat { channels: 2, sample_rate: 48_000.0, output: Some("Headphones".into()) };
+        app.format = Some(format.clone());
+        // Settings written by older versions must leave the playback chain dry.
+        app.preferences = serde_json::from_str(r#"{"headphone_room_percent":{"Headphones":95},
+            "output_spatial":{"Headphones":{"width_percent":0,"virtual_speakers_percent":100}}}"#).unwrap();
+        assert_eq!(app.playback_effects().output.room_amount, 0.0);
+        assert_eq!(app.crossfeed().percent(), 0);
+        assert!(!app.preferences.limiter_enabled);
+        assert!(app.set_advanced_effects(Crossfeed::new(37), true));
+        app.preferences.save(&app.directory).unwrap();
+        let saved: Preferences = serde_json::from_str(&storage::read_text(&app.directory.join("preferences.json")).unwrap()).unwrap();
+        assert_eq!(saved.headphone_crossfeed["Headphones"].percent(), 37);
+        assert!(saved.limiter_enabled);
+
+        format.output = Some("HDMI".into());
+        app.format = Some(format.clone());
+        assert_eq!(app.crossfeed().percent(), 0);
+        assert!(app.playback_effects().output.limiter_enabled);
+        format.output = Some("Headphones".into());
+        format.channels = 1;
+        app.format = Some(format.clone());
+        assert_eq!(app.crossfeed().percent(), 0);
+        assert!(!app.set_advanced_effects(Crossfeed::new(25), true));
+        format.channels = 2;
+        app.format = Some(format);
+        assert_eq!(app.crossfeed().percent(), 37);
+        assert!(app.set_advanced_effects(Crossfeed::default(), false));
+        assert!(app.preferences.headphone_crossfeed.is_empty());
+        fs::remove_dir_all(&app.directory).unwrap();
+    }
 
     fn app_for_preset_tests(standard: Config) -> App {
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -1513,6 +1845,7 @@ mod tests {
             drag_origin: None,
             pending_band_removal: None,
             pending_preset_load: None,
+            pending_preset_deletion: None,
             plot_spectrum: vec![],
             format: None,
             undo: VecDeque::new(),
@@ -1520,6 +1853,117 @@ mod tests {
             pending_fit: None,
             fit_cache: fit::Cache::default(),
         }
+    }
+
+    #[test]
+    fn phase_selection_persists_outside_the_preset() {
+        let mut app = app_for_preset_tests(Config::default());
+        let old: Preferences = serde_json::from_str("{\"auto_headroom\":true}").unwrap();
+        assert_eq!(old.phase_mode, phase::Mode::Minimum);
+        assert!(old.auto_headroom);
+
+        for mode in [phase::Mode::Zero, phase::Mode::Matched] {
+            app.set_phase_mode(mode).unwrap();
+            let saved: Preferences = serde_json::from_str(
+                &storage::read_text(&app.directory.join("preferences.json")).unwrap(),
+            ).unwrap();
+            assert_eq!(saved.phase_mode, mode);
+        }
+        assert_eq!(app.cfg, Config::default());
+        fs::remove_dir_all(&app.directory).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_preset_requires_confirmation_and_repairs_saved_selections() {
+        use i_slint_backend_testing::{AccessibleRole, ElementHandle};
+
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = MainWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(683.0, 384.0));
+        let mut app = app_for_preset_tests(Config::default());
+        app.save_preset("Desk").unwrap();
+        let desk = app.presets[1].id();
+        app.remember_current(None);
+        app.fallback = Some((app.cfg.clone(), app.selected, app.edited));
+        app.save_preset("Keep").unwrap();
+        let keep = app.presets[2].id();
+        app.remember_current(None);
+        let playing = app.cfg.clone();
+        app.preferences.outputs.insert("Desk DAC".into(), desk.clone());
+        app.preferences.outputs.insert("Other DAC".into(), keep.clone());
+        app.preferences.save(&app.directory).unwrap();
+        refresh_preset_names(&ui, &app);
+        update_controls(&ui, &app);
+        let app = Rc::new(RefCell::new(app));
+        let weak = ui.as_weak();
+        let state = app.clone();
+        ui.on_request_preset_deletion(move |index| {
+            request_preset_deletion(&weak.unwrap(), &mut state.borrow_mut(), index as usize);
+        });
+        let weak = ui.as_weak();
+        let state = app.clone();
+        ui.on_resolve_preset_deletion(move |confirmed| {
+            resolve_preset_deletion(&weak.unwrap(), &mut state.borrow_mut(), confirmed)
+                .err().unwrap_or_default().into()
+        });
+        ui.show().unwrap();
+        let button = |name: &str| ElementHandle::find_by_accessible_label(&ui, name)
+            .find(|element| element.accessible_role() == Some(AccessibleRole::Button)).unwrap();
+        let custom = || Preset::load_custom(&app.borrow().directory.join("presets")).unwrap();
+
+        button("Select Preset").invoke_accessible_default_action();
+        let name = button("Desk");
+        let delete = button("Delete Desk");
+        assert!(delete.absolute_position().x >= name.absolute_position().x + name.size().width);
+        delete.mock_single_click(slint::platform::PointerEventButton::Left);
+        assert_eq!(app.borrow().pending_preset_deletion.as_deref(), Some(desk.as_str()));
+        assert_eq!(custom().len(), 2);
+        button("Cancel").invoke_accessible_default_action();
+        assert!(app.borrow().pending_preset_deletion.is_none());
+        assert_eq!(custom().len(), 2);
+
+        button("Delete Desk").invoke_accessible_default_action();
+        button("Delete preset").invoke_accessible_default_action();
+        assert!(ElementHandle::find_by_accessible_label(&ui, "Delete Desk").next().is_none());
+        assert!(ElementHandle::find_by_accessible_label(&ui, "Keep (selected)").next().is_some());
+        assert_eq!(custom().into_iter().map(|preset| preset.id()).collect::<Vec<_>>(), [keep.clone()]);
+        let app = app.borrow();
+        assert_eq!(app.cfg, playing);
+        assert_eq!(app.selected, Some(1));
+        assert!(!app.edited);
+        assert!(matches!(&app.fallback, Some((_, None, true))));
+        assert_eq!((app.undo[0].selected, app.undo[0].edited), (None, true));
+        assert_eq!(app.undo[1].selected, Some(1));
+        let saved: Preferences = serde_json::from_str(
+            &storage::read_text(&app.directory.join("preferences.json")).unwrap(),
+        ).unwrap();
+        assert!(!saved.outputs.contains_key("Desk DAC"));
+        assert_eq!(saved.outputs["Other DAC"], keep);
+        fs::remove_dir_all(&app.directory).unwrap();
+    }
+
+    #[test]
+    fn deleting_flat_hides_it_for_later_sessions_and_preserves_the_active_eq() {
+        let flat = Config::flat_spline();
+        let mut app = app_for_preset_tests(flat.clone());
+        app.presets = Preset::bundled().unwrap();
+        let preset_count = app.presets.len();
+        let flat_id = app.presets[0].id();
+        app.active_output = Some("DAC".into());
+        app.fallback = Some((Config::default(), None, true));
+        app.preferences.outputs.insert("DAC".into(), flat_id.clone());
+        assert!(app.remove_preset(&flat_id).unwrap().is_none());
+        assert_eq!(app.cfg, flat);
+        assert_eq!(app.selected, None);
+        assert!(app.edited);
+        assert!(app.fallback.is_none());
+        let saved: Preferences = serde_json::from_str(
+            &storage::read_text(&app.directory.join("preferences.json")).unwrap(),
+        ).unwrap();
+        assert!(saved.hidden_builtin_presets.contains(&flat_id));
+        assert!(saved.outputs.is_empty());
+        assert_eq!(app.presets.len(), preset_count - 1);
+        fs::remove_dir_all(&app.directory).unwrap();
     }
 
     #[test]

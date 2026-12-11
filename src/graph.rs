@@ -8,8 +8,29 @@ use tiny_skia::{Path, PathBuilder};
 const MAX_GAIN_DB: f64 = 24.0;
 const W: usize = 1920;
 const H: usize = 260;
+const MIN_FREQUENCY: f64 = 20.0;
+const MAX_FREQUENCY: f64 = 20_000.0;
+const FREQUENCY_RATIO: f64 = MAX_FREQUENCY / MIN_FREQUENCY;
+pub const FREQUENCY_LABELS: [u32; 5] = [20, 100, 1000, 10000, 20000];
+const GRID_FREQUENCIES: [u32; 10] = [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000];
 static RESPONSE_FREQUENCIES: LazyLock<[f64; W]> =
-    LazyLock::new(|| std::array::from_fn(|x| 20.0 * 1000.0_f64.powf(x as f64 / (W - 1) as f64)));
+    LazyLock::new(|| std::array::from_fn(|x| frequency_at_position(x as f64 / (W - 1) as f64)));
+
+// #######################################################
+// map gain and frequency to graph coordinates
+// #######################################################
+
+pub fn frequency_position(frequency: f64) -> f64 {
+    (frequency / MIN_FREQUENCY).log10() / 3.0
+}
+
+fn frequency_at_position(x: f64) -> f64 {
+    MIN_FREQUENCY * FREQUENCY_RATIO.powf(x.clamp(0.0, 1.0))
+}
+
+fn rounded_frequency(x: f64) -> f64 {
+    (frequency_at_position(x) * 10.0).round() / 10.0
+}
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct GainAxis {
@@ -39,7 +60,7 @@ impl GainAxis {
 
     pub fn band_values(self, x: f64, y: f64) -> (f64, f64) {
         let gain = f64::from(self.range) * (1.0 - 2.0 * y.clamp(0.0, 1.0));
-        (frequency_at(x), self.round_gain(gain))
+        (rounded_frequency(x), self.round_gain(gain))
     }
 
     fn round_gain(self, gain: f64) -> f64 {
@@ -50,14 +71,9 @@ impl GainAxis {
 
 pub fn position(frequency_hz: f64, gain_db: f64) -> (f64, f64) {
     (
-        (frequency_hz / 20.0).log10() / 3.0,
+        frequency_position(frequency_hz),
         (MAX_GAIN_DB - gain_db) / (2.0 * MAX_GAIN_DB),
     )
-}
-
-fn frequency_at(x: f64) -> f64 {
-    let frequency_hz = 20.0 * 1000.0_f64.powf(x.clamp(0.0, 1.0));
-    (frequency_hz * 10.0).round() / 10.0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -66,6 +82,10 @@ pub struct Dot {
     pub y: f64,
     pub enabled: bool,
 }
+
+// #######################################################
+// apply graph gestures to EQ bands and spline points
+// #######################################################
 
 #[derive(Clone, Copy)]
 pub struct BandDrag {
@@ -78,10 +98,11 @@ pub struct BandDrag {
 
 impl BandDrag {
     pub fn new(index: usize, band: &Band) -> Self {
-        Self { index, frequency: band.frequency_hz, gain: band.gain_db, q: band.q, axis: GainAxis::default() }
+        Self { index, frequency: band.frequency_hz, gain: band.gain_db, q: band.q,
+            axis: GainAxis::default() }
     }
 
-    pub fn with_axis(mut self, axis: GainAxis) -> Self {
+    pub fn with_gain_axis(mut self, axis: GainAxis) -> Self {
         self.axis = axis;
         self
     }
@@ -110,7 +131,7 @@ impl BandDrag {
 }
 
 fn drag_values(frequency: f64, gain: f64, dx: f64, dy: f64, axis: GainAxis) -> (f64, f64) {
-    let moved_frequency = if dx == 0.0 { frequency } else { frequency_at(position(frequency, gain).0 + dx) };
+    let moved_frequency = if dx == 0.0 { frequency } else { rounded_frequency(frequency_position(frequency) + dx) };
     let moved_gain = if dy == 0.0 { gain } else { axis.round_gain(gain - dy * axis.span()) };
     (moved_frequency, moved_gain)
 }
@@ -125,6 +146,10 @@ pub fn hit_band(dots: &[Dot], x: f64, y: f64, width: f64, height: f64) -> Option
     }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(index, _)| index)
 }
 
+// #######################################################
+// reuse the response curve and rendered graph
+// #######################################################
+
 #[derive(Default)]
 pub struct GraphCache {
     bands: Vec<Band>,
@@ -134,6 +159,7 @@ pub struct GraphCache {
     other_mode_bands: Option<Vec<Band>>,
     output_offset: f64,
     sample_rate: f64,
+    phase_mode: crate::phase::Mode,
     pub axis: GainAxis,
     curve: Vec<f64>,
     curve_path: Option<Path>,
@@ -144,6 +170,14 @@ pub struct GraphCache {
 }
 
 impl GraphCache {
+    pub fn set_phase_mode(&mut self, mode: crate::phase::Mode) {
+        use crate::phase::Mode::Matched;
+        if (self.phase_mode == Matched) != (mode == Matched) {
+            self.sample_rate = 0.0;
+        }
+        self.phase_mode = mode;
+    }
+
     pub fn set_range(&mut self, range: i32) {
         let axis = GainAxis::new(range);
         if self.axis != axis {
@@ -176,7 +210,7 @@ impl GraphCache {
         let mut changed = self.dots.len() != cfg.bands.len();
         self.dots.truncate(cfg.bands.len());
         for (index, band) in cfg.bands.iter().enumerate() {
-            let (x, _) = position(band.frequency_hz, band.gain_db);
+            let x = frequency_position(band.frequency_hz);
             let y = if cfg.spline && !cfg.bypass && !self.curve.is_empty() {
                 // The sampled curve includes both editors' filters. The saved
                 // spline gain is relative to the filters at conversion time.
@@ -216,8 +250,9 @@ impl GraphCache {
             } else if cfg.bypass {
                 vec![0.0; W]
             } else {
-                let frequencies = RESPONSE_FREQUENCIES.iter().map(|&frequency| frequency.min(rate / 2.0));
-                cfg.response(frequencies, rate)
+                let frequencies = RESPONSE_FREQUENCIES.iter()
+                    .map(|frequency| frequency.min(rate / 2.0));
+                cfg.response_in_mode(frequencies, rate, self.phase_mode)
             };
             self.bands.clone_from(&cfg.bands);
             self.spline_source.clone_from(&cfg.spline_source);
@@ -248,7 +283,7 @@ impl GraphCache {
 
 fn band_spline(bands: &[Band], axis: GainAxis) -> Option<Path> {
     let mut points = bands.iter().map(|band| {
-        let (x, _) = position(band.frequency_hz, band.gain_db);
+        let x = frequency_position(band.frequency_hz);
         // Clip the finished curve at the viewport, preserving its shape near the edges.
         let y = axis.y(band.gain_db);
         ((x * W as f64) as f32, (y * H as f64) as f32)
@@ -281,8 +316,8 @@ fn render(curve: Option<&Path>, axis: GainAxis, offset: f64, bypass: bool, spect
     let spectrum_fill = colors.graph_tint(0.17);
     for (i, value) in spectrum.iter().enumerate() {
         let height = value.clamp(0.0, 1.0) * (H - 18) as f32;
-        let start = i as f32 * W as f32 / spectrum.len() as f32;
-        let end = (i + 1) as f32 * W as f32 / spectrum.len() as f32;
+        let start = ((i as f64 / spectrum.len() as f64) * W as f64) as f32;
+        let end = (((i + 1) as f64 / spectrum.len() as f64) * W as f64) as f32;
         let gutter = (end - start) * 0.15;
         canvas.rect(start + gutter, H as f32 - height, end - start - 2.0 * gutter, height, spectrum_fill);
     }
@@ -295,9 +330,8 @@ fn render(curve: Option<&Path>, axis: GainAxis, offset: f64, bypass: bool, spect
         let y = (axis.y(db - offset) * (H - 1) as f64).round() as f32;
         canvas.rect(0.0, y, W as f32, 1.0, if index == 0 { PLOT_ZERO } else { PLOT_GRID });
     }
-    for f in [20.0_f64, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 20000.0] {
-        let (normalized_x, _) = position(f, 0.0);
-        let x = (normalized_x * (W - 1) as f64).round() as f32;
+    for frequency in GRID_FREQUENCIES {
+        let x = (frequency_position(f64::from(frequency)) * (W - 1) as f64).round() as f32;
         canvas.rect(x, 0.0, 1.0, H as f32, PLOT_GRID);
     }
     if let Some(path) = curve {
@@ -459,7 +493,7 @@ mod tests {
         assert_eq!(cache.dots[0].y, 0.25);
         assert_eq!(cache.axis.band_values(0.5, 0.275).1, 0.45);
 
-        let mut drag = BandDrag::new(0, &cfg.bands[0]).with_axis(cache.axis);
+        let mut drag = BandDrag::new(0, &cfg.bands[0]).with_gain_axis(cache.axis);
         assert!(drag.update(&mut cfg, 0.0, -0.0025));
         assert_eq!(cfg.bands[0].gain_db, 0.505);
     }
@@ -578,7 +612,7 @@ mod tests {
         assert!(cfg.add_peak(1000.0, 0.0));
         let mut cache = GraphCache::default();
         let mut draw = |cfg: &Config| {
-            let (effective, _) = crate::listening::prepare(cfg, None, true, 48000.0, 2);
+            let (effective, _) = crate::listening::prepare(cfg, None, true, 48000.0, 2, crate::phase::Mode::Minimum);
             cache.frame(&effective, &[], 48000.0, TEST_SIZE);
             cache.update_dots(&effective);
             (cache.dots.clone(), cache.output_bounds(), effective)

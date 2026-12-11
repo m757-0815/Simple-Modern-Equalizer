@@ -1,7 +1,11 @@
-use crate::{BandRow, GraphDot, MainWindow, ToneClipping};
+use crate::{BandRow, FrequencyRegion, GraphDot, MainWindow, ToneClipping};
 use i_slint_backend_testing::{AccessibleRole, ElementHandle};
 use slint::{ComponentHandle, LogicalPosition, LogicalSize, Model, SharedString, VecModel, platform::{Key, PointerEventButton, WindowEvent}};
 use std::{cell::{Cell, RefCell}, rc::Rc};
+
+// #######################################################
+// start a test window without a desktop session
+// #######################################################
 
 fn window() -> MainWindow {
     i_slint_backend_testing::init_no_event_loop();
@@ -19,6 +23,83 @@ fn element(ui: &MainWindow, label: &str, role: AccessibleRole) -> ElementHandle 
 
 fn open_settings(ui: &MainWindow) {
     element(ui, "Settings", AccessibleRole::Button).invoke_accessible_default_action();
+}
+
+// #######################################################
+// check settings, phase selection, and display preferences
+// #######################################################
+
+#[test]
+fn playback_settings_offer_all_eq_phase_modes() {
+    let ui = window();
+    let selected = Rc::new(Cell::new(0));
+    let captured = selected.clone();
+    ui.on_change_phase_mode(move |mode| captured.set(mode));
+    ui.show().unwrap();
+    open_settings(&ui);
+
+    let choice = element(&ui, "EQ phase mode", AccessibleRole::Combobox);
+    assert_eq!(choice.accessible_value().unwrap(), "Minimum Phase");
+    choice.invoke_accessible_expand_action();
+    for (index, name) in ["Matched Phase", "Linear Phase", "Zero Phase (Beta)"].into_iter().enumerate() {
+        key(&ui, Key::DownArrow);
+        assert_eq!(ui.get_phase_mode_index(), index as i32 + 1);
+        assert_eq!(choice.accessible_value().unwrap(), name);
+    }
+    key(&ui, Key::Return);
+    assert_eq!(selected.get(), 3);
+}
+
+#[test]
+fn eq_graph_keeps_logarithmic_labels_at_different_widths() {
+    let ui = window();
+    crate::update_eq_frequency_ticks(&ui);
+    ui.set_show_live_view(false);
+    ui.show().unwrap();
+
+    ui.window().set_size(LogicalSize::new(480.0, 920.0));
+    assert!(ElementHandle::find_by_accessible_label(&ui, "20 kHz").next().is_some());
+    assert!(ElementHandle::find_by_accessible_label(&ui, "10k").next().is_none());
+    ui.window().set_size(LogicalSize::new(1120.0, 920.0));
+    assert!(ElementHandle::find_by_accessible_label(&ui, "10k").next().is_some());
+    open_settings(&ui);
+
+    assert!(ElementHandle::find_by_accessible_label(&ui, "EQ frequency scale").next().is_none());
+    let middle_tick = ui.get_eq_frequency_ticks().row_data(2).unwrap();
+    assert_eq!(middle_tick.label, "1k");
+    assert!((middle_tick.position - 0.5663).abs() < 0.001);
+}
+
+#[test]
+fn phase_help_opens_next_to_the_dropdown_and_returns_to_settings() {
+    let ui = window();
+    ui.window().set_size(LogicalSize::new(683.0, 384.0));
+    ui.set_phase_mode_index(1);
+    ui.show().unwrap();
+    open_settings(&ui);
+
+    let choice = element(&ui, "EQ phase mode", AccessibleRole::Combobox);
+    let help = element(&ui, "About EQ phase modes", AccessibleRole::Button);
+    assert!(help.absolute_position().x > choice.absolute_position().x + choice.size().width);
+    help.invoke_accessible_default_action();
+
+    assert!(ElementHandle::find_by_accessible_label(&ui, "EQ phase modes").next().is_some());
+    for name in ["Minimum Phase", "Matched Phase", "Linear Phase"] {
+        assert!(ElementHandle::find_by_accessible_label(&ui, name).next().is_some(), "{name}");
+    }
+    let first = ElementHandle::find_by_accessible_label(&ui, "Minimum Phase").next().unwrap();
+    first.scroll(0.0, -1000.0);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(250));
+    let last = ElementHandle::find_by_accessible_label(&ui, "Zero Phase (Beta)").next().unwrap();
+    let close = element(&ui, "Close", AccessibleRole::Button);
+    assert!(last.absolute_position().y + last.size().height < close.absolute_position().y);
+    assert!(close.absolute_position().y + close.size().height <= 384.0);
+
+    key(&ui, Key::Escape);
+    assert!(ElementHandle::find_by_accessible_label(&ui, "EQ phase modes").next().is_none());
+    element(&ui, "About EQ phase modes", AccessibleRole::Button).invoke_accessible_default_action();
+    element(&ui, "Close", AccessibleRole::Button).invoke_accessible_default_action();
+    assert_eq!(element(&ui, "EQ phase mode", AccessibleRole::Combobox).accessible_value().unwrap(), "Matched Phase");
 }
 
 #[test]
@@ -53,6 +134,25 @@ fn preset_menu_requests_equalizer_apo_import() {
     element(&ui, "Select Preset", AccessibleRole::Button).invoke_accessible_default_action();
     element(&ui, "Import Equalizer APO", AccessibleRole::Button).invoke_accessible_default_action();
     assert!(requested.get());
+}
+
+#[test]
+fn playback_and_filter_dropdowns_have_distinct_accessible_names() {
+    let ui = window();
+    ui.set_connected(true);
+    ui.set_show_live_view(false);
+    ui.set_outputs(crate::text_model(["Follow system default".into(), "Speakers".into()]));
+    ui.set_bands(Rc::new(VecModel::from(vec![BandRow::default(); 2])).into());
+    ui.show().unwrap();
+
+    for index in 1..=2 {
+        let filter = element(&ui, &format!("Band {index} filter type"), AccessibleRole::Combobox);
+        assert_eq!(filter.accessible_value().unwrap(), "Peak");
+    }
+
+    open_settings(&ui);
+    let output = element(&ui, "Output device", AccessibleRole::Combobox);
+    assert_eq!(output.accessible_value().unwrap(), "Follow system default");
 }
 
 #[test]
@@ -121,7 +221,7 @@ fn applying_the_accent_updates_the_app_symbol_and_can_reset_it() {
 }
 
 #[test]
-fn about_opens_in_both_layouts_and_shows_the_license() {
+fn about_shows_the_developer_credit_and_license_in_both_layouts() {
     let ui = window();
     let license = include_str!("../LICENSE").trim();
     ui.set_license_text(license.into());
@@ -132,6 +232,7 @@ fn about_opens_in_both_layouts_and_shows_the_license() {
         ui.set_simple_layout(simple);
         open_settings(&ui);
         element(&ui, "About", AccessibleRole::Button).invoke_accessible_default_action();
+        assert!(ElementHandle::find_by_accessible_label(&ui, "Developed by Maximilian Hachen").next().is_some());
         element(&ui, "Read GPLv3", AccessibleRole::Button).invoke_accessible_default_action();
         let license_view = element(&ui, "GNU General Public License", AccessibleRole::TextInput);
         assert_eq!(license_view.accessible_value().unwrap(), license);
@@ -140,6 +241,10 @@ fn about_opens_in_both_layouts_and_shows_the_license() {
         assert!(ElementHandle::find_by_accessible_label(&ui, "Read GPLv3").next().is_none());
     }
 }
+
+// #######################################################
+// check tone control gestures and changes
+// #######################################################
 
 #[test]
 fn double_clicking_bass_resets_only_that_lever() {
@@ -246,7 +351,7 @@ fn band_toggle_does_not_submit_uncommitted_number_fields() {
     let capture = toggled.clone();
     ui.on_edit_band_enabled(move |index, enabled| capture.set(Some((index, enabled))));
     ui.show().unwrap();
-    ui.window().set_size(LogicalSize::new(1120.0, 1100.0));
+    ui.window().set_size(LogicalSize::new(1120.0, 1220.0));
 
     let frequency = element(&ui, "Band 1 frequency", AccessibleRole::TextInput);
     frequency.set_accessible_value("incomplete");
@@ -377,10 +482,15 @@ fn now_playing_shows_the_song_and_optional_artist_in_both_layouts() {
     assert!(ElementHandle::find_by_accessible_label(&ui, "An Example Song").next().is_some());
 }
 
+// #######################################################
+// check graph editing, deletion, and resizing
+// #######################################################
+
 #[test]
 fn graph_continues_dragging_the_renumbered_band() {
     let ui = window();
     ui.set_show_live_view(false);
+    ui.window().set_size(LogicalSize::new(1120.0, 1120.0));
     let bands = VecModel::from((0..3).map(|index| BandRow {
         frequency: format!("{}.0", 100 * (index + 1)).into(),
         gain_label: "+0.0 dB".into(),
@@ -458,6 +568,11 @@ fn edited_band_removal_can_be_cancelled_or_confirmed() {
         element(&ui, button, AccessibleRole::Button).invoke_accessible_default_action();
         assert_eq!(decision.get(), Some(confirmed));
     }
+    decision.set(None);
+    ui.invoke_warn_single_band_removal(2);
+    key(&ui, Key::Escape);
+    assert_eq!(decision.get(), Some(false));
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Remove").next().is_none());
 }
 
 #[test]
@@ -533,6 +648,10 @@ fn shrinking_eq_from_its_bottom_edge_keeps_its_top_fixed_while_scrolled() {
     assert_eq!(grip.absolute_position().y, bottom.y - 70.0);
 }
 
+// #######################################################
+// check monitor choices and readings
+// #######################################################
+
 #[test]
 fn live_panel_selects_all_displays_and_visibility_stays_in_settings() {
     let ui = window();
@@ -544,21 +663,44 @@ fn live_panel_selects_all_displays_and_visibility_stays_in_settings() {
     let display = element(&ui, "Live display", AccessibleRole::Combobox);
     assert_eq!(display.accessible_value().unwrap(), "Bars");
     display.invoke_accessible_expand_action();
-    for (index, label) in ["Oscilloscope", "Stereo Level", "Before / After EQ", "Loudness History", "Stereo Field"].into_iter().enumerate() {
+    for (index, label) in ["Oscilloscope", "Stereo Level", "Before / After EQ", "Loudness History", "Stereo Field", "True Peak"].into_iter().enumerate() {
         key(&ui, Key::DownArrow);
         assert_eq!(ui.get_live_mode(), index as i32 + 1);
         assert_eq!(display.accessible_value().unwrap(), label);
     }
     key(&ui, Key::Return);
     ui.set_simple_layout(false);
-    assert_eq!(element(&ui, "Live display", AccessibleRole::Combobox).accessible_value().unwrap(), "Stereo Field");
+    assert_eq!(element(&ui, "Live display", AccessibleRole::Combobox).accessible_value().unwrap(), "True Peak");
     open_settings(&ui);
     let toggle = element(&ui, "Live Monitor", AccessibleRole::Checkbox);
     toggle.invoke_accessible_default_action();
     assert!(!ui.get_show_live_view());
     assert!(ElementHandle::find_by_accessible_label(&ui, "Live display").next().is_none());
     toggle.invoke_accessible_default_action();
-    assert_eq!(element(&ui, "Live display", AccessibleRole::Combobox).accessible_value().unwrap(), "Stereo Field");
+    assert_eq!(element(&ui, "Live display", AccessibleRole::Combobox).accessible_value().unwrap(), "True Peak");
+}
+
+#[test]
+fn true_peak_displays_overs_and_a_resettable_maximum() {
+    let ui = window();
+    ui.set_live_mode(crate::live::TRUE_PEAK_MODE);
+    ui.set_true_peak_left(1.2);
+    ui.set_true_peak_right(-3.6);
+    ui.set_true_peak_max_left(1.4);
+    ui.set_true_peak_max_right(-3.0);
+    let reset = Rc::new(Cell::new(false));
+    let reset_event = reset.clone();
+    ui.on_reset_true_peak(move || reset_event.set(true));
+    ui.show().unwrap();
+
+    for simple in [true, false] {
+        ui.set_simple_layout(simple);
+        for label in ["Left true peak: +1.2 dBTP", "Right true peak: -3.6 dBTP", "Max L +1.4  ·  R -3 dBTP"] {
+            assert!(ElementHandle::find_by_accessible_label(&ui, label).next().is_some(), "{label}");
+        }
+    }
+    element(&ui, "Reset true-peak hold", AccessibleRole::Button).invoke_accessible_default_action();
+    assert!(reset.get());
 }
 
 #[test]
@@ -580,6 +722,162 @@ fn stereo_level_displays_separate_channel_readings_in_both_layouts() {
     assert!(shows("Right level: −∞ dBFS"));
     ui.set_live_mode(0);
     assert!(!shows("Left level: -12 dBFS"));
+}
+
+#[test]
+fn advanced_effects_are_below_the_preamp_in_both_layouts() {
+    let ui = window();
+    ui.set_connected(true);
+    ui.set_crossfeed_available(true);
+    let changes = Rc::new(Cell::new(0));
+    let changes_seen = changes.clone();
+    ui.on_change_advanced_effects(move || changes_seen.set(changes_seen.get() + 1));
+    ui.show().unwrap();
+    assert!(!ui.get_show_advanced());
+    assert!(ElementHandle::find_by_element_id(&ui, "MainWindow::advanced-panel").next().is_none());
+    ui.set_show_advanced(true);
+
+    for (simple, width) in [
+        (true, 480.0), (true, 819.0), (true, 820.0), (true, 1120.0),
+        (false, 480.0), (false, 819.0), (false, 820.0), (false, 1120.0),
+    ] {
+        ui.set_simple_layout(simple);
+        ui.window().set_size(LogicalSize::new(width, 920.0));
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: LogicalPosition::new(10.0, 560.0),
+            delta_x: 0.0,
+            delta_y: -300.0,
+        });
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(250));
+        let preamp = ElementHandle::find_by_element_id(&ui, "MainWindow::levels-panel").next().unwrap();
+        let advanced = ElementHandle::find_by_element_id(&ui, "MainWindow::advanced-panel").next().unwrap();
+        assert!(advanced.absolute_position().y >= preamp.absolute_position().y + preamp.size().height);
+        assert!(ElementHandle::find_by_accessible_label(&ui, "Advanced").next().is_some());
+        let previous_y;
+        {
+            let (name, percent) = ("Headphone Crossfeed", "0");
+            let slider = element(&ui, name, AccessibleRole::Slider);
+            let amount = element(&ui, &format!("{name} percent"), AccessibleRole::Spinbox);
+            assert_eq!(slider.accessible_value().unwrap(), percent);
+            assert_eq!(amount.accessible_value().unwrap(), percent);
+            let slider_position = slider.absolute_position();
+            let amount_position = amount.absolute_position();
+            let right_inset = advanced.absolute_position().x + advanced.size().width
+                - amount_position.x - amount.size().width;
+            assert!(slider_position.y > advanced.absolute_position().y);
+            assert!(amount_position.x >= slider_position.x + slider.size().width);
+            assert!((14.0..=34.0).contains(&right_inset), "{name} percentage inset at {width}px: {right_inset}");
+            assert!(slider.size().width >= 130.0, "{name} slider at {width}px should use the available width");
+            let slider_center = slider_position.y + slider.size().height / 2.0;
+            let amount_center = amount_position.y + amount.size().height / 2.0;
+            assert!((slider_center - amount_center).abs() <= 1.0);
+            previous_y = slider_position.y;
+        }
+        let limiter = element(&ui, "Output Limiter", AccessibleRole::Checkbox);
+        assert_eq!(limiter.accessible_checked(), Some(false));
+        assert!(limiter.absolute_position().y > previous_y);
+    }
+
+    let crossfeed = element(&ui, "Headphone Crossfeed", AccessibleRole::Slider);
+    let crossfeed_amount = element(&ui, "Headphone Crossfeed percent", AccessibleRole::Spinbox);
+    crossfeed.set_accessible_value("37");
+    element(&ui, "Output Limiter", AccessibleRole::Checkbox).invoke_accessible_default_action();
+    assert_eq!(changes.get(), 2);
+    assert_eq!(ui.get_crossfeed_percent(), 37.0);
+    assert!(ui.get_limiter_enabled());
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert_eq!(crossfeed_amount.accessible_value().unwrap(), "37");
+
+    crossfeed_amount.invoke_accessible_increment_action();
+    assert_eq!(crossfeed.accessible_value().unwrap().parse::<f32>().unwrap(), 38.0);
+    assert_eq!(changes.get(), 3);
+
+    ui.set_crossfeed_percent(20.0);
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    assert_eq!(crossfeed_amount.accessible_value().unwrap(), "20");
+    assert_eq!(changes.get(), 3);
+
+    ui.set_crossfeed_available(false);
+    for control in [&crossfeed, &crossfeed_amount] {
+        assert_eq!(control.accessible_enabled(), Some(false));
+    }
+
+    ui.set_simple_layout(true);
+    open_settings(&ui);
+    let toggle = element(&ui, "Advanced", AccessibleRole::Checkbox);
+    assert_eq!(toggle.accessible_checked(), Some(true));
+    toggle.invoke_accessible_default_action();
+    assert!(!ui.get_show_advanced());
+    assert!(ElementHandle::find_by_element_id(&ui, "MainWindow::advanced-panel").next().is_none());
+    toggle.invoke_accessible_default_action();
+    assert!(ui.get_show_advanced());
+    assert_eq!(ui.get_crossfeed_percent(), 20.0);
+    assert!(ui.get_limiter_enabled());
+}
+
+#[test]
+fn all_advanced_controls_scroll_into_view_at_minimum_window_size() {
+    let ui = window();
+    ui.set_connected(true);
+    ui.set_crossfeed_available(true);
+    ui.set_show_advanced(true);
+    ui.set_limiter_enabled(true);
+    ui.window().set_size(LogicalSize::new(480.0, 360.0));
+    ui.show().unwrap();
+
+    let controls = ["Headphone Crossfeed percent", "Output Limiter", "Show limiter on EQ graph"];
+    for simple in [false, true] {
+        ui.set_simple_layout(simple);
+        let scroll = ElementHandle::find_by_element_id(&ui, "MainWindow::window-scroll").next().unwrap();
+        let viewport_top = scroll.absolute_position().y + 2.0;
+        let mut visible = controls.map(|_| false);
+        for _ in 0..28 {
+            for (seen, label) in visible.iter_mut().zip(controls) {
+                *seen |= ElementHandle::find_by_accessible_label(&ui, label).any(|control| {
+                    let y = control.absolute_position().y;
+                    y >= viewport_top && y + control.size().height <= 358.0
+                });
+            }
+            if visible.iter().all(|seen| *seen) { break; }
+            ui.window().dispatch_event(WindowEvent::PointerScrolled {
+                position: LogicalPosition::new(8.0, 315.0), delta_x: 0.0, delta_y: -45.0,
+            });
+            i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(250));
+        }
+        assert!(visible.iter().all(|seen| *seen), "simple={simple}: {visible:?}");
+    }
+}
+
+#[test]
+fn limiter_overlay_marks_the_eq_graph_only_while_enabled() {
+    let ui = window();
+    ui.set_show_advanced(true);
+    ui.set_show_live_view(false);
+    ui.set_connected(true);
+    ui.window().set_size(LogicalSize::new(540.0, 1080.0));
+    ui.show().unwrap();
+
+    let limiter = element(&ui, "Output Limiter", AccessibleRole::Checkbox);
+    let show = element(&ui, "Show limiter on EQ graph", AccessibleRole::Checkbox);
+    assert!(show.absolute_position().x > limiter.absolute_position().x + limiter.size().width);
+    assert_eq!(show.accessible_enabled(), Some(false));
+    limiter.invoke_accessible_default_action();
+    assert_eq!(show.accessible_checked(), Some(false));
+
+    ui.set_limiter_graph_label("Limiter −3.0 dB".into());
+    ui.set_limiter_regions(Rc::new(VecModel::from(vec![FrequencyRegion { start: 0.5, end: 0.6 }])).into());
+    let band = || ElementHandle::find_by_element_id(&ui, "MainWindow::limiter-band").next();
+    assert!(band().is_none());
+    show.invoke_accessible_default_action();
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Limiter −3.0 dB").next().is_some());
+    let plot = ElementHandle::find_by_element_id(&ui, "MainWindow::plot").next().unwrap();
+    assert!((band().unwrap().absolute_position().x - plot.absolute_position().x - plot.size().width * 0.5).abs() < 1.0);
+
+    ui.set_bypass(true);
+    assert!(band().is_none());
+    ui.set_bypass(false);
+    show.invoke_accessible_default_action();
+    assert!(band().is_none());
 }
 
 #[test]
@@ -779,6 +1077,7 @@ fn window_scroll_reaches_the_last_band() {
 #[test]
 fn preset_naming_can_be_retried_in_the_same_popup() {
     let ui = window();
+    ui.set_simple_layout(true);
     ui.set_presets(Rc::new(VecModel::from(vec![SharedString::from("Flat")])).into());
     let requests = Rc::new(RefCell::new(Vec::new()));
     let capture = requests.clone();
@@ -795,6 +1094,7 @@ fn preset_naming_can_be_retried_in_the_same_popup() {
     }
     key(&ui, Key::Return);
     assert_eq!(*requests.borrow(), vec![(false, "".into()), (false, "Late Night".into())]);
+    assert!(ElementHandle::find_by_accessible_label(&ui, "Preset saved.").next().is_some());
 }
 
 #[test]
@@ -851,6 +1151,17 @@ fn standard_eq_monitor_shows_output_peak_and_clip_state() {
     let shows = |label| ElementHandle::find_by_accessible_label(&ui, label).next().is_some();
     assert!(shows("OFFLINE"));
     ui.set_connected(true);
+    // Keep the 8 px meter centered beside both the label and the readout.
+    let center = |id| {
+        let item = ElementHandle::find_by_element_id(&ui, id).next().unwrap();
+        item.absolute_position().y + item.size().height / 2.0
+    };
+    for width in [480.0, 1120.0, 2500.0] {
+        ui.window().set_size(LogicalSize::new(width, 1000.0));
+        for id in ["MainWindow::clip-label", "MainWindow::clip-peak", "MainWindow::clip-state"] {
+            assert!((center("MainWindow::clip-bar") - center(id)).abs() <= 1.0);
+        }
+    }
     assert!(shows("NO CLIP"));
     ui.set_output_peak_dbfs(-6.0);
     assert!(shows("-6 dBFS"));
@@ -859,6 +1170,10 @@ fn standard_eq_monitor_shows_output_peak_and_clip_state() {
     ui.set_simple_layout(true);
     assert!(!shows("CLIPPING"));
 }
+
+// #######################################################
+// check fullscreen and compact layouts
+// #######################################################
 
 #[test]
 fn escape_exits_full_screen_and_clears_the_settings_checkbox() {
@@ -1026,6 +1341,7 @@ fn navigation_stays_compact_after_window_resize_and_restore() {
 #[test]
 fn tiled_and_portrait_windows_keep_navigation_and_power_in_view() {
     let ui = window();
+    crate::update_eq_frequency_ticks(&ui);
     ui.show().unwrap();
     for (width, height) in [(960.0, 540.0), (1366.0, 384.0), (683.0, 384.0), (540.0, 960.0),
         (540.0, 1920.0), (720.0, 1280.0), (480.0, 360.0)]
@@ -1045,6 +1361,11 @@ fn tiled_and_portrait_windows_keep_navigation_and_power_in_view() {
             if !simple && height < 500.0 {
                 let plot = ElementHandle::find_by_element_id(&ui, "MainWindow::plot").next().unwrap();
                 assert!(plot.absolute_position().y + plot.size().height <= height);
+                for label in ["20 Hz", "20 kHz"] {
+                    let tick = ElementHandle::find_by_accessible_label(&ui, label).next().unwrap();
+                    assert!(tick.absolute_position().y + tick.size().height <= height,
+                        "{label} is outside the initial viewport at {width}×{height}");
+                }
             }
         }
     }
@@ -1063,7 +1384,7 @@ fn narrow_layout_stacks_levels_and_parametric_band_controls() {
     ui.set_show_live_view(false);
     ui.set_bands(Rc::new(VecModel::from(vec![BandRow { frequency: "1000.0".into(), enabled: true,
         q: "0.7".into(), gain_label: "+0.0 dB".into(), ..BandRow::default() }])).into());
-    ui.window().set_size(LogicalSize::new(540.0, 960.0));
+    ui.window().set_size(LogicalSize::new(540.0, 1080.0));
     ui.show().unwrap();
 
     let frequency = element(&ui, "Band 1 frequency", AccessibleRole::TextInput);
@@ -1110,6 +1431,72 @@ fn settings_and_preset_popups_fit_and_scroll_on_a_short_tile() {
     element(&ui, "Preset 1 (selected)", AccessibleRole::Button).scroll(0.0, -1000.0);
     i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(250));
     assert!(ElementHandle::find_by_accessible_label(&ui, "Preset 15").next().is_some());
+}
+
+#[test]
+fn preset_menu_sizes_to_its_list_and_resizes_from_the_corner() {
+    use slint::private_unstable_api::re_exports::{ItemRc, LogicalPoint, WindowInner};
+
+    let ui = window();
+    let presets = crate::presets::Preset::bundled().unwrap();
+    let last = presets.last().unwrap().config.name.clone();
+    ui.set_presets(crate::text_model(
+        presets.into_iter().map(|preset| preset.config.name),
+    ));
+    ui.show().unwrap();
+    let open = element(&ui, "Select Preset", AccessibleRole::Button);
+    let popup = || {
+        let popups = WindowInner::from_pub(ui.window()).active_popups();
+        ItemRc::new_root(popups[0].component.clone())
+    };
+    let size = || {
+        let size = popup().geometry().size;
+        LogicalSize::new(size.width, size.height)
+    };
+    let origin = || popup().map_to_native_window(LogicalPoint::zero());
+    open.invoke_accessible_default_action();
+
+    let original = size();
+    let right_edge = origin().x + original.width;
+    assert!(original.width >= 500.0);
+    assert!(ElementHandle::find_by_accessible_label(&ui, &last).next().is_some());
+    let delete = element(&ui, &format!("Delete {last}"), AccessibleRole::Button);
+    assert!(delete.size().width <= 40.0);
+
+    let drag_corner = |dx, dy| {
+        let grip = element(&ui, "Preset menu size", AccessibleRole::Slider);
+        let corner = grip.absolute_position();
+        let origin = origin();
+        let target = LogicalPosition::new(
+            origin.x + corner.x + grip.size().width / 2.0 + dx,
+            origin.y + corner.y + grip.size().height / 2.0 + dy,
+        );
+        grip.mock_drag(target, PointerEventButton::Left);
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    };
+    drag_corner(-120.0, 60.0);
+    let resized = size();
+    assert_eq!(
+        resized,
+        LogicalSize::new(original.width + 120.0, original.height + 60.0),
+    );
+    assert_eq!(origin().x + resized.width, right_edge);
+
+    drag_corner(60.0, -120.0);
+    let smaller = size();
+    assert_eq!(
+        smaller,
+        LogicalSize::new(original.width + 60.0, original.height - 60.0),
+    );
+    assert_eq!(origin().x + smaller.width, right_edge);
+
+    ui.invoke_dismiss_presets();
+    open.invoke_accessible_default_action();
+    assert_eq!(size(), smaller);
+    ui.window().set_size(LogicalSize::new(480.0, 360.0));
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(16));
+    let compact = size();
+    assert!(compact.width <= 460.0 && compact.height <= 340.0);
 }
 
 #[test]

@@ -1,8 +1,12 @@
 use crate::{Config, read_config, storage};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
+use std::{collections::{BTreeMap, BTreeSet}, fs, io, path::{Path, PathBuf}, time::{SystemTime, UNIX_EPOCH}};
 
 pub const DEFAULT_EQ_PLOT_HEIGHT: i32 = 260;
+
+// #######################################################
+// load built-in and user presets
+// #######################################################
 
 #[derive(Clone)]
 pub struct Preset {
@@ -13,6 +17,18 @@ pub struct Preset {
 impl Preset {
     pub fn builtin(config: Config) -> Self {
         Self { config, path: None }
+    }
+
+    pub fn bundled() -> Result<Vec<Self>, String> {
+        let catalog: Vec<Config> = serde_json::from_str(include_str!("../presets/catalog.json"))
+            .map_err(|error| error.to_string())?;
+        let mut presets = vec![Self::builtin(Config::flat_spline())];
+        for mut config in catalog {
+            config.validate()?;
+            config.sort_bands();
+            presets.push(Self::builtin(config));
+        }
+        Ok(presets)
     }
 
     pub fn id(&self) -> String {
@@ -75,6 +91,15 @@ impl Preset {
         Ok(())
     }
 
+    pub fn delete_file(&self) -> Result<(), String> {
+        let path = self.path.as_ref().ok_or("This built-in preset has no preset file.")?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Could not delete the preset file ({error}).")),
+        }
+    }
+
     fn write(&self, config: &Config) -> Result<(), String> {
         config.validate()?;
         let path = self.path.as_ref().ok_or("Save a copy of this built-in preset to edit it.")?;
@@ -83,18 +108,73 @@ impl Preset {
     }
 }
 
+// #######################################################
+// persist display choices and output links
+// #######################################################
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Preferences {
     pub auto_headroom: bool,
     pub simple_auto_headroom: bool,
+    pub phase_mode: crate::phase::Mode,
+    #[serde(rename = "headphone_crossfeed_percent", alias = "headphone_crossfeed")]
+    pub headphone_crossfeed: BTreeMap<String, Crossfeed>,
+    pub limiter_enabled: bool,
     pub outputs: BTreeMap<String, String>,
+    pub hidden_builtin_presets: BTreeSet<String>,
     pub live_size: i32,
     pub live_view_height: Option<i32>,
     pub eq_plot_height: i32,
     pub eq_range_db: i32,
     pub display: DisplayPreferences,
     pub colors: crate::theme::ThemeColors,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(from = "SavedCrossfeed")]
+pub struct Crossfeed(u8);
+
+impl Crossfeed {
+    pub fn new(percent: u8) -> Self {
+        Self(percent.min(100))
+    }
+
+    pub fn percent(self) -> u8 {
+        self.0
+    }
+
+    pub fn settings(self) -> (f64, bool) {
+        (f64::from(self.0) / 100.0, self.0 > 0)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedCrossfeed {
+    Percent(u8),
+    Preset(CrossfeedPreset),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CrossfeedPreset {
+    Off,
+    Low,
+    Medium,
+    High,
+}
+
+impl From<SavedCrossfeed> for Crossfeed {
+    fn from(saved: SavedCrossfeed) -> Self {
+        Self::new(match saved {
+            SavedCrossfeed::Percent(percent) => percent,
+            SavedCrossfeed::Preset(CrossfeedPreset::Off) => 0,
+            SavedCrossfeed::Preset(CrossfeedPreset::Low) => 25,
+            SavedCrossfeed::Preset(CrossfeedPreset::Medium) => 50,
+            SavedCrossfeed::Preset(CrossfeedPreset::High) => 100,
+        })
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -104,22 +184,27 @@ pub struct DisplayPreferences {
     pub live_mode: i32,
     pub band_list: bool,
     pub levels: bool,
+    pub advanced: bool,
     pub clipping: bool,
+    pub limiter_overlay: bool,
     pub preset_button: bool,
     pub eq_spectrum: bool,
 }
 
 impl DisplayPreferences {
     pub fn live_mode_index(&self) -> i32 {
-        self.live_mode.saturating_sub(2).clamp(0, crate::live::STEREO_FIELD_MODE)
+        match self.live_mode {
+            8 => crate::live::TRUE_PEAK_MODE,
+            saved => saved.saturating_sub(2).clamp(0, crate::live::STEREO_FIELD_MODE),
+        }
     }
 }
 
 impl Default for DisplayPreferences {
     fn default() -> Self {
         Self {
-            live_mode: 2, band_list: true, levels: true,
-            clipping: true, preset_button: true, eq_spectrum: false,
+            live_mode: 2, band_list: true, levels: true, advanced: false,
+            clipping: true, limiter_overlay: false, preset_button: true, eq_spectrum: false,
         }
     }
 }
@@ -129,7 +214,11 @@ impl Default for Preferences {
         Self {
             auto_headroom: false,
             simple_auto_headroom: true,
+            phase_mode: crate::phase::Mode::default(),
+            headphone_crossfeed: BTreeMap::new(),
+            limiter_enabled: false,
             outputs: BTreeMap::new(),
+            hidden_builtin_presets: BTreeSet::new(),
             live_size: 1,
             live_view_height: None,
             eq_plot_height: DEFAULT_EQ_PLOT_HEIGHT,
@@ -176,6 +265,34 @@ mod tests {
     }
 
     #[test]
+    fn preferences_ignore_the_removed_scale_and_keep_other_display_options() {
+        let preferences: Preferences = serde_json::from_str(r#"{
+            "display": {"eq_frequency_scale": "linear", "live_mode": 3, "band_list": false}
+        }"#).unwrap();
+        assert_eq!(preferences.display.live_mode, 3);
+        assert!(!preferences.display.band_list);
+        let saved = serde_json::to_value(&preferences).unwrap();
+        assert!(saved["display"].get("eq_frequency_scale").is_none());
+    }
+
+    #[test]
+    fn previous_crossfeed_levels_load_as_percentages() {
+        let mut preferences: Preferences = serde_json::from_str(r#"{
+            "headphone_crossfeed": {"One": "off", "Two": "low", "Three": "medium", "Four": "high"},
+            "display": {"live_mode": 2}
+        }"#).unwrap();
+        for (output, percent) in [("One", 0), ("Two", 25), ("Three", 50), ("Four", 100)] {
+            assert_eq!(preferences.headphone_crossfeed[output].percent(), percent);
+        }
+        assert!(!preferences.display.advanced);
+        preferences.display.advanced = true;
+        let saved = serde_json::to_value(&preferences).unwrap();
+        assert_eq!(saved["headphone_crossfeed_percent"]["Two"], 25);
+        assert_eq!(saved["display"]["advanced"], true);
+        assert!(serde_json::from_value::<Preferences>(saved).unwrap().display.advanced);
+    }
+
+    #[test]
     fn saved_live_display_ids_survive_removed_displays() {
         for (saved, expected) in [
             (0, crate::live::BARS_MODE),
@@ -186,6 +303,7 @@ mod tests {
             (5, crate::live::BEFORE_AFTER_MODE),
             (6, crate::live::LOUDNESS_HISTORY_MODE),
             (7, crate::live::STEREO_FIELD_MODE),
+            (8, crate::live::TRUE_PEAK_MODE),
         ] {
             let display: DisplayPreferences =
                 serde_json::from_str(&format!(r#"{{"live_mode":{saved}}}"#)).unwrap();
@@ -196,17 +314,22 @@ mod tests {
 
     #[test]
     fn bundled_catalog_is_valid_and_preserves_legacy_keys() {
-        let catalog: Vec<Config> = serde_json::from_str(include_str!("../presets/catalog.json")).unwrap();
-        let mut ids = std::collections::HashSet::from([String::from("builtin:Flat")]);
-        let mut names = std::collections::HashSet::from([String::from("flat")]);
-        let presets = catalog.into_iter().map(|mut config| {
-            config.sort_bands();
-            config.validate().unwrap();
-            let preset = Preset::builtin(config);
-            assert!(ids.insert(preset.id()));
-            assert!(names.insert(preset.config.name.to_lowercase()));
-            preset
-        }).collect::<Vec<_>>();
+        let presets = Preset::bundled().unwrap();
+        assert_eq!(presets.iter().map(Preset::id).collect::<Vec<_>>(), [
+            "builtin:Flat",
+            "builtin:DT 770 PRO - 32 ohms",
+            "builtin:DT 770 PRO - 80 ohms",
+            "builtin:DT 770 PRO - 250 ohms",
+            "builtin:DT 990 PRO - 80 ohms",
+            "builtin:DT 990 PRO - 250 ohms",
+            "builtin:DT 990 PRO Black Edition - 80 ohms",
+            "builtin:DT 990 PRO Black Edition - 250 ohms",
+            "builtin:DT 990 Edition - 32 ohms",
+            "builtin:DT 990 Edition - 250 ohms",
+            "builtin:DT 990 Edition - 600 ohms",
+            "builtin:DT 990 PRO X - 48 ohms",
+        ]);
+        assert_eq!(presets[0].config, Config::flat_spline());
 
         let old_name = "DT 990 PRO - 250 ohms";
         let preset = presets.iter().find(|preset| preset.config.name == format!("Beyerdynamic {old_name}")).unwrap();

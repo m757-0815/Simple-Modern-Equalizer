@@ -1,6 +1,10 @@
 use crate::config::Band;
 use rustfft::{FftPlanner, num_complex::Complex};
 
+// #######################################################
+// evaluate the spline on a logarithmic frequency axis
+// #######################################################
+
 // A 20 px handle needs this fraction of the log-frequency graph at minimum window width.
 pub const MIN_POINT_GAP: f64 = 0.028;
 
@@ -22,8 +26,15 @@ pub fn gain_at(points: &[Band], frequency: f64) -> f64 {
     }
 }
 
+// #######################################################
+// export the spline correction as an impulse response
+// #######################################################
+
 pub fn kernel_wav(points: &[Band], sample_rate: u32) -> Vec<u8> {
-    let taps = kernel(points, sample_rate);
+    wav(&kernel(points, sample_rate), sample_rate)
+}
+
+pub fn wav(taps: &[f64], sample_rate: u32) -> Vec<u8> {
     let data_size = (taps.len() * 4) as u32;
     let mut wav = Vec::with_capacity(44 + data_size as usize);
     wav.extend(b"RIFF");
@@ -38,13 +49,13 @@ pub fn kernel_wav(points: &[Band], sample_rate: u32) -> Vec<u8> {
     wav.extend(32_u16.to_le_bytes());
     wav.extend(b"data");
     wav.extend(data_size.to_le_bytes());
-    for tap in taps {
+    for &tap in taps {
         wav.extend((tap as f32).to_le_bytes());
     }
     wav
 }
 
-fn kernel(points: &[Band], sample_rate: u32) -> Vec<f64> {
+pub(crate) fn kernel(points: &[Band], sample_rate: u32) -> Vec<f64> {
     let size = (sample_rate as usize / 4).next_power_of_two().clamp(8192, 65536);
     let mut spectrum: Vec<_> = (0..size).map(|bin| {
         let frequency = f64::from(sample_rate) * bin.min(size - bin) as f64 / size as f64;
